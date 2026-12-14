@@ -1,536 +1,232 @@
-#!/usr/bin/env python3
+# --- obfuscated decoder (auto-generated) ---
+import base64 as _b64
+def d(e):
+    _k = "Cyy2026ObfKey"
+    x = _b64.b64decode(e)
+    return bytes(x[i] ^ ord(_k[i % len(_k)]) for i in range(len(x))).decode("utf-8")
+# --- end decoder ---
+
 # -*- coding: utf-8 -*-
-"""草原云 · 多账号任务助手
-
-功能概览
-    1. 签到：查询当日状态，提交签到并复核结果。
-    2. 阅读：获取任务、记录足迹、等待阅读时间并上报，逐项查询完成状态。
-    3. 验证：接入既有验证模块，或使用按账号与用途配置的人工有效凭证。
-    4. 抽奖：查询可用次数，逐次提交并核对扣次情况。
-    5. 金币与兑现：查询余额、预览可兑档位，可选提交兑现申请。
-    6. 报告：汇总各步骤状态，并按配置发送 PushPlus 通知。
-
-执行顺序
-    配置检查 → 账号独立上下文 → 代理选择 → App 登录 → 活动身份初始化
-    → 签到 → 阅读任务 → 抽奖 → 金币查询 → 可选兑现 → 汇总推送
-
-账号配置
-    默认读取 accounts.json，兼容 {"accounts": [...]} 与纯数组两种结构，
-    字段用 mobile / password，可附带 remark 等备注字段（登录时忽略）。
-    账号文件缺失时回退解析 caoyuanyun_read.js 的 DEFAULT_CYY_ACCOUNT。
-    CYY=手机号#密码 可显式覆盖，使用 & 或换行分隔，优先于上述文件来源。
-    显式 CYY_* 配置优先于 CAOYUANYUN_* 兼容配置。
-
-常用配置
-    CYY_READ_SECONDS       阅读等待秒数，默认 60；支持 60,70 区间。
-    CYY_MAX_TASKS          本次最多处理的未完成任务数，0 表示不设数量限制。
-    CYY_NO_SIGNIN          1 跳过签到，默认 0。
-    CYY_NO_TASKS           1 跳过阅读，默认 0。
-    CYY_NO_LOTTERY         1 跳过抽奖，默认 0。
-    CYY_WORKERS            账号并发数，默认 1；同一账号内部顺序执行。
-    CYY_WITHDRAW           1 允许提交兑现申请；默认 0，仅预览。
-    CYY_STATE_DIR          断点记录和运行锁目录，默认位于脚本旁。
-    PUSH_PLUS_TOKEN        可选，配置后发送执行报告。
-
-结果状态
-    SUCCESS  已确认完成       PARTIAL  部分完成       FAILED  已确认失败
-    SKIPPED  跳过或无需执行   BLOCKED  缺少必要条件   UNKNOWN  结果待确认
-
-运行边界
-    HTTP 获取页面与等待不会执行页面 JavaScript；任务完成以服务端状态为准。
-    写请求超时可能已被服务器处理，先复核状态，避免直接重复提交。
-    金币查询失败显示未知；兑现申请受理不代表实际到账。
-    每次启动执行一轮；每日运行由青龙或系统任务计划调度。
-
-依赖与维护
-    必需：requests、pycryptodome；既有验证模块另需 Pillow、numpy。
-    活动 ID、接口响应和验证凭证有效性依赖平台规则，请按平台信息维护。
-    完整配置、离线测试和恢复说明见《使用与优化说明.md》。
 """
+草原云(内蒙古日报) 每日阅读任务 自动完成脚本
+===========================================
+基于 StormSniffer HAR 抓包 + 前端 JS(index.*.js) 逆向还原:
+  - Access-Api-Signature: md5(appid + guid32 + ts + getAASkey(appkey))
+  - getAASkey(appkey) = md5(偶数位字符 + 奇数位字符)
+  - 登录方式: 通过 _auth_appuserinit(需原生App登录后拿到的 app_user_token)
+    / 或直接复用已有 access_token
+  - 短信验证码登录(原生App tm_encrypt_data AES加密) 暂未实现
 
+依赖: 仅标准库 (urllib/hashlib/json)
+用法:
+  python 草原云自动阅读.py                        # 从 token.txt 读 access_token
+  python 草原云自动阅读.py --token <access_token>
+  python 草原云自动阅读.py --app-user-token <app_user_token> --phone 130****  --user-id 2921482
+  python 草原云自动阅读.py --activity 11106660 --read-seconds 65 --max-tasks 10
+  
+青龙面板环境变量说明：
+  CAOYUAN_ACCOUNTS     多账号，格式：手机号#密码，多个账号换行分隔
+                       也支持平铺：手机号1#密码1#手机号2#密码2
+  CAOYUAN_ACCOUNT      单账号手机号（可选）
+  CAOYUAN_PASSWORD     单账号密码（可选）
+  CAOYUAN_READ_SECONDS 每篇文章模拟阅读秒数，默认 65
+                       （活动 rule.time_limit=60，必须≥60 才算完成，低于会自动上调到 65）
+  CAOYUAN_IGNORE_TIMELIMIT 设为 1 可忽略最短时长限制（调试用，会导致任务被拒）
+  CAOYUAN_ACTIVITY     活动ID，默认 11106724（阅读领红包第八期）
+  CAOYUAN_SIGNIN       是否每日签到，默认 true
+  CAOYUAN_SIGNIN_ACTIVITY 签到活动ID，默认 10609053（签到金币第八期正式版）
+                       留空则自动探测仍在期内的那一期
+  CAOYUAN_ONLY_SIGNIN  设为 1 只做签到、不做阅读任务
+  CAOYUAN_MAX_TASKS    最多完成任务数，默认 0 表示全部未完成
+  CAOYUAN_PROXY        自定义代理 ip:port（可选）
+  CAOYUAN_NO_PROXY     是否禁用代理，默认 false
+  CAOYUAN_PROXY_MODE   account=每号自动换 IP（默认）/ fixed=用 CAOYUAN_PROXY / off=直连
+  CAOYUAN_PROXY_API    代理提取接口（默认吃面板的 PROXY_API，会自动把 minute 抬到 15）
+  CAOYUAN_PROXY_STRICT 1=拿不到代理就跳过该号（默认，绝不暴露服务器真实 IP）；0=允许直连兜底
+  CAOYUAN_PROXY_RETRY  每个号最多提取几次代理，默认 5
+  CAOYUAN_PUSH         战报推送：auto=用面板里已启用的推送通道（默认）；off=不推
+  CYY_PUSH_DRY         设为 1 只渲染不真发（调试推送排版用）
+
+单篇耗时说明：每篇需停留 ≥60 秒，10 篇约 11 分钟/账号，属正常节奏。
+
+必装依赖：
+  pycryptodome        账密登录 AES 加密
+  Pillow              滑块验证码图片处理
+  numpy               滑块验证码缺口识别
+"""
+import argparse
 import base64
-import builtins
+import gzip
 import hashlib
+import hmac
 import json
 import math
 import os
 import random
 import re
 import secrets
-import sqlite3
+import string
 import sys
-import threading
 import time
 import uuid
-import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+import urllib.error
+import urllib.parse
+import urllib.request
 from io import BytesIO
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlencode, urlsplit
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# 面板容器内第三方依赖放在挂载卷 /app/Dumb-Panel/pylibs（重启不丢）
+_pylibs = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pylibs")
+if os.path.isdir(_pylibs) and _pylibs not in sys.path:
+    sys.path.insert(0, _pylibs)
+
 try:
     from Crypto.Cipher import AES
     from Crypto.Util.Padding import pad, unpad
     HAS_CRYPTO = True
 except ImportError:
     HAS_CRYPTO = False
+
 try:
     from PIL import Image
     import numpy as np
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
-for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, 'reconfigure'):
-        try:
-            stream.reconfigure(encoding='utf-8')
-        except (ValueError, OSError):
-            pass
+
+APP_ID = "nmgrb"
+API_BASE = d(("Kw0NQkMIGWAbB2UMADYXAVoeUVki"))
+STATIC_BASE = d(("Kw0NQkMIGWAREioRECBLVEtRHF82FwgzDVcgFhQ="))
+H5_DOMAIN = d(("Kw0NQkMIGWAMCywXG20AVFoFHF82FwgzDVcgFhQ="))
+CYY_BASE = d(("Kw0NQkMIGWABHzJLFy4eGktJHFUgD0goCw=="))
+# 阅读领红包活动(每期会换ID)。第八期正式版: 2026-12-08 10:00 ~ 12-25 23:59
+# 脚本会依次探测下列活动ID, 取第一个存在"进行中任务"的
+ACTIVITY_ID = "11106724"          # 阅读领红包第八期正式版
+ACTIVITY_IDS = ["11106724", "11106679", "11106660"]   # 新 -> 旧, 自动回退
+MODULE_ID = "41603"               # 每日阅读任务列表 的 module_id
+# 活动 rule.time_limit 要求阅读满 60s 才算完成任务(前端提示"阅读太快"), 默认留 5s 余量
+DEFAULT_READ_SECONDS = 65
+# 签到活动(每期会换)。第八期「签到金币第八期正式版」: 2026-12-08 10:00 ~ 12-25 23:59
+# 旧 ID 10609043 / 10609026 已结束 -> 签到会报"活动已结束"
+DEFAULT_SIGNIN_ACTIVITY = 10609053
+SIGNIN_ACTIVITY_IDS = ["10609053", "10609043", "10609026"]   # 新 -> 旧, 自动回退
+SIGNIN_MODULE_ID = "41002"       # 签到 module_id (m_id)
+# 阅读任务完成后由服务端下发的绑定抽奖(活动详情 other_set.lottery.id 里读, 这里只做兜底)
+LOTTERY_FALLBACK_ID = "baae103051104c234c7408"   # 阅读得金币第八期正式版
+LOTTERY_MAX_DRAWS = 30
+USER_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) TMAppName/caoyuanyun "
+              "TMAppName/caoyuanyun tm_language/zh-cn")
+APP_USER_AGENT = "TMProject/4.7.0 (iPhone; iOS 17.0; Scale/3.00)"
+# 文章页真实打开环境: App 内嵌 WebView(Android)
+WEBVIEW_UA = ("Mozilla/5.0 (Linux; Android 12; Redmi K30 Pro Build/SKQ1.211006.001; wv) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/96.0.4664.104 "
+              "Mobile Safari/537.36 AgentWeb/4.1.3  UCBrowser/11.6.4.950  AgentWeb/4.1.3  cyy_caoyuan")
+OKHTTP_UA = "okhttp 4.7.6"
+X_REQUESTED_WITH = "com.innermongoliadaily.activity"
+REFERER = H5_DOMAIN + "/"
+
+# 滑块验证码 AES 密钥(config pro)
+CAPTCHA_AES_KEY = d(("dCkfAlNUbB8qH3opThMqS2JWcVAfWhR5Jz4qTU8DfHU=")).encode()
+CAPTCHA_AES_IV = d(("eysKZHthdQdaCxpRFXQaDA==")).encode()
 
 
-# ============================================================================
-# 01 · 配置兼容与参数解析
-# ============================================================================
-
-def _compat_env():
-    """兼容网页版环境变量，并保留显式 CYY_* 配置的优先级。
-
-    将正向的签到、阅读开关转换为脚本使用的跳过标记。
-    """
-    mapping = {
-        'CYY': 'CAOYUANYUN_ACCOUNTS',
-        'CYY_READ_SECONDS': 'CAOYUANYUN_READ_SECONDS',
-        'CYY_MAX_TASKS': 'CAOYUANYUN_MAX_TASKS',
-        'CYY_PROXY': 'CAOYUANYUN_PROXY',
-    }
-    for dst, src in mapping.items():
-        if dst not in os.environ and src in os.environ:
-            os.environ[dst] = os.environ[src]
-    for dst, src in [('CYY_NO_SIGNIN', 'CAOYUANYUN_SIGNIN'),
-                     ('CYY_NO_TASKS', 'CAOYUANYUN_DO_TASKS')]:
-        if dst not in os.environ and src in os.environ:
-            value = os.environ[src].strip().lower()
-            os.environ[dst] = '0' if value in ('1', 'true', 'yes', 'on') else '1'
-    if 'CYY_NO_TASKS' not in os.environ and 'CYY_DO_TASKS' in os.environ:
-        os.environ['CYY_NO_TASKS'] = '0' if os.environ['CYY_DO_TASKS'].strip().lower() in (
-            '1', 'true', 'yes', 'on') else '1'
-
-
-CONFIG_ERRORS = []                                                              # 收集配置错误，启动检查统一报告。
-
-
-def _env_int(name, default, minimum=0, maximum=None):
-    """读取并校验整数配置；无效时记录配置错误并返回默认值。"""
-    try:
-        value = int(os.getenv(name, str(default)))
-        if value < minimum or (maximum is not None and value > maximum):
-            raise ValueError()
-        return value
-    except (TypeError, ValueError):
-        CONFIG_ERRORS.append(f'{name} 必须是有效范围内的整数')
-        return default
-
-
-def _env_float(name, default, minimum=0, maximum=None):
-    """读取有限数值配置，并检查上下限；无效配置留待启动时统一报告。"""
-    try:
-        value = float(os.getenv(name, str(default)))
-        if not math.isfinite(value) or value < minimum or (maximum is not None and value > maximum):
-            raise ValueError()
-        return value
-    except (TypeError, ValueError):
-        CONFIG_ERRORS.append(f'{name} 必须是有效范围内的数字')
-        return default
-
-
-def _env_bool(name, default=False):
-    """读取布尔配置，支持 0/1、false/true、no/yes 和 off/on。"""
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    value = raw.strip().lower()
-    if value in ('1', 'true', 'yes', 'on'):
-        return True
-    if value in ('0', 'false', 'no', 'off'):
-        return False
-    CONFIG_ERRORS.append(f'{name} 必须为 0/1 或 false/true')
-    return default
-
-
-def parse_cyy(value):
-    """按 & 或换行拆分账号配置，去除空白项。"""
-    return [part.strip() for part in re.split(r'[&\r\n]+', value or '') if part.strip()]
-
-
-def _normalize_account(entry):
-    """把单条账号记录规范化为 手机号#密码，兼容备注字段与字符串写法。
-
-    账号文件中的备注、昵称、设备指纹等字段不参与登录，这里一律丢弃；
-    字符串写法按第一个 # 拆分，额外分段（备注）同样丢弃。
-    """
-    if isinstance(entry, str):
-        parts = [part.strip() for part in entry.split('#')]
-        mobile = parts[0] if parts else ''
-        password = parts[1] if len(parts) > 1 else ''
-        return f'{mobile}#{password}' if mobile and password else ''
-    if not isinstance(entry, dict):
-        return ''
-    mobile = str(entry.get('mobile') or entry.get('phone') or entry.get('account')
-                 or entry.get('username') or entry.get('手机号') or '').strip()
-    password = str(entry.get('password') or entry.get('pwd') or entry.get('密码') or '').strip()
-    return f'{mobile}#{password}' if mobile and password else ''
-
-
-def _accounts_from_json(path):
-    """从 accounts.json 读取账号，兼容 {"accounts": [...]} 与纯数组两种结构。"""
-    try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return []
-    if isinstance(data, dict):
-        data = data.get('accounts') or data.get('list') or []
-    if not isinstance(data, list):
-        return []
-    accounts = []
-    for entry in data:
-        account = _normalize_account(entry)
-        if account:
-            accounts.append(account)
-    return accounts
-
-
-def _accounts_from_js(path):
-    """从 caoyuanyun_read.js 的 DEFAULT_CYY_ACCOUNT 定义中解析账号表。"""
-    try:
-        text = Path(path).read_text(encoding='utf-8')
-    except OSError:
-        return []
-    match = re.search(r'DEFAULT_CYY_ACCOUNT\s*=\s*(.*?);', text, re.S)
-    if not match:
-        return []
-    raw = ''.join(re.findall(r"'([^']*)'", match.group(1)))
-    accounts = []
-    for part in parse_cyy(raw):
-        account = _normalize_account(part)
-        if account:
-            accounts.append(account)
-    return accounts
-
-
-def _accounts_file_candidates():
-    """列出 accounts.json 候选路径：显式配置、脚本同目录、账号脚本同目录。"""
-    candidates = []
-    if CYY_ACCOUNTS_FILE:
-        candidates.append(Path(CYY_ACCOUNTS_FILE).expanduser())
-    candidates.append(Path(__file__).resolve().parent / 'accounts.json')
-    candidates.append(Path(CYY_ACCOUNTS_JS).expanduser().parent / 'accounts.json')
-    return candidates
-
-
-def load_accounts():
-    """按优先级读取账号，返回账号列表与来源说明。
-
-    优先级：显式 CYY 环境变量 → accounts.json → caoyuanyun_read.js 默认账号表。
-    CYY 沿用 & 或换行分隔；文件来源统一规范化为 手机号#密码。
-    """
-    explicit = [_normalize_account(part) for part in parse_cyy(os.getenv('CYY', ''))]
-    explicit = [account for account in explicit if account]
-    if explicit:
-        return explicit, 'CYY 环境变量'
-    for path in _accounts_file_candidates():
-        accounts = _accounts_from_json(path)
-        if accounts:
-            return accounts, f'账号文件 {path}'
-    accounts = _accounts_from_js(CYY_ACCOUNTS_JS)
-    if accounts:
-        return accounts, f'默认账号表 {CYY_ACCOUNTS_JS}'
-    return [], '未找到账号来源'
-
-
-def _parse_read_seconds(raw):
-    """解析固定阅读时长或两个端点的区间，返回升序的秒数范围。"""
-    try:
-        parts = [int(x.strip()) for x in (raw or '60').split(',')]
-        if len(parts) not in (1, 2) or min(parts) < 1 or max(parts) > 86400:
-            raise ValueError()
-        return min(parts), max(parts)
-    except (TypeError, ValueError):
-        CONFIG_ERRORS.append('CYY_READ_SECONDS 必须是正整数或两个正整数的区间')
-        return 60, 60
-
-
-_compat_env()
-
-# ============================================================================
-# 02 · 账号、业务开关与运行配置
-# ============================================================================
-
-CYY_ACCOUNTS_FILE = os.getenv('CYY_ACCOUNTS_FILE', '').strip()                   # 可选：accounts.json 完整路径；留空则自动查找候选位置。
-CYY_ACCOUNTS_JS = os.getenv('CYY_ACCOUNTS_JS', 'D:/nvm/test/caoyuanyun_read.js')  # 账号回退来源：caoyuanyun_read.js 的默认账号表。
-CYY, CYY_ACCOUNTS_SOURCE = load_accounts()                                      # 账号列表：手机号#密码，来源见 CYY_ACCOUNTS_SOURCE。
-APP_NAME = '草原云（内蒙古日报）'                                               # 应用显示名称。
-CYY_READ_SECONDS = _parse_read_seconds(os.getenv('CYY_READ_SECONDS', '60'))     # 阅读等待区间，单位为秒。
-CYY_MIN_READ_SECONDS = _env_int('CYY_MIN_READ_SECONDS', 60, 1, 86400)           # 阅读等待下限，默认 60 秒。
-CYY_ALLOW_FAST_READ = _env_bool('CYY_ALLOW_FAST_READ')                          # 是否取消配置的阅读下限；服务端规则仍需满足。
-CYY_MAX_TASKS = _env_int('CYY_MAX_TASKS', 0)                                    # 本次最多处理的未完成任务数；0 不设数量限制。
-CYY_NO_SIGNIN = _env_bool('CYY_NO_SIGNIN')                                      # 为 true 时跳过签到。
-CYY_NO_TASKS = _env_bool('CYY_NO_TASKS')                                        # 为 true 时跳过阅读任务。
-CYY_DO_TASKS = not CYY_NO_TASKS                                                 # 阅读正向开关，与 CYY_NO_TASKS 保持相反含义。
-CYY_NO_LOTTERY = _env_bool('CYY_NO_LOTTERY')                                    # 为 true 时跳过抽奖。
-CYY_WITHDRAW = _env_bool('CYY_WITHDRAW')                                        # 是否允许提交兑现申请；默认仅预览。
-CYY_WITHDRAW_RATE = _env_int('CYY_WITHDRAW_RATE', 100, 1)                       # 每元对应的金币数，须与活动兑换比例一致。
-CYY_WORKERS = _env_int('CYY_WORKERS', 1, 1, 64)                                 # 账号并发数；默认 1，同一账号仍顺序执行。
-CYY_PAGE_SIZE = _env_int('CYY_PAGE_SIZE', 30, 1, 100)                           # 任务列表每页数量。
-CYY_MAX_PAGES = _env_int('CYY_MAX_PAGES', 100, 1, 100)                          # 任务列表查询页数上限。
-CYY_CONFIRM_ATTEMPTS = _env_int('CYY_CONFIRM_ATTEMPTS', 3, 1, 10)               # 服务端状态复核次数上限。
-CYY_CONFIRM_GAP = _env_float('CYY_CONFIRM_GAP', 2, 0, 60)                       # 相邻状态复核的等待间隔，单位为秒。
-CYY_QUERY_RETRIES = _env_int('CYY_QUERY_RETRIES', 2, 0, 5)                      # 只读查询失败后的额外重试次数。
-CYY_LOTTERY_GAP = _env_float('CYY_LOTTERY_GAP', 8, 0, 600)                      # 相邻抽奖提交的等待间隔，单位为秒。
-# 每账号、每业务日期的累计抽奖提交上限。
-CYY_MAX_LOTTERY_ATTEMPTS = _env_int('CYY_MAX_LOTTERY_ATTEMPTS', 100, 1, 1000)
-# 建立连接的超时秒数。
-CYY_HTTP_CONNECT_TIMEOUT = _env_float('CYY_HTTP_CONNECT_TIMEOUT', 5, 0.1, 120)
-CYY_HTTP_READ_TIMEOUT = _env_float('CYY_HTTP_READ_TIMEOUT', 20, 0.1, 300)       # 读取响应的超时秒数。
-REQUEST_TIMEOUT = (CYY_HTTP_CONNECT_TIMEOUT, CYY_HTTP_READ_TIMEOUT)             # requests 使用的连接、读取超时组合。
-CYY_TRUST_ENV = _env_bool('CYY_TRUST_ENV')                                      # 是否继承系统代理等环境配置。
-CYY_ALLOW_DIRECT_FALLBACK = _env_bool('CYY_ALLOW_DIRECT_FALLBACK', True)        # 代理获取失败且无静态代理时，是否允许直连回退。
-CYY_START_DELAY_MIN = _env_int('CYY_START_DELAY_MIN', 5, 0, 3600)               # 每账号启动延迟的最小秒数。
-CYY_START_DELAY_MAX = _env_int('CYY_START_DELAY_MAX', 10, 0, 3600)              # 每账号启动延迟的最大秒数。
-if CYY_START_DELAY_MIN > CYY_START_DELAY_MAX:
-    CONFIG_ERRORS.append('CYY_START_DELAY_MIN 不能大于 CYY_START_DELAY_MAX')
-CYY_OPTION_ID = os.getenv('CYY_OPTION_ID', '').strip()                          # 可选：明确指定服务器返回的任务活动选项。
-CYY_TIMEZONE = os.getenv('CYY_TIMEZONE', 'Asia/Shanghai')                       # 业务日期与日志时间使用的时区。
-# SQLite 断点记录与运行锁的保存目录。
-CYY_STATE_DIR = Path(os.getenv('CYY_STATE_DIR', str(Path(__file__).resolve().parent / '.caoyuanyun_state'))).expanduser()
-PUSH_PLUS_TOKEN = os.getenv('PUSH_PLUS_TOKEN', '')                              # 可选的 PushPlus 凭证；完整值不应进入日志。
-CYY_ACTIVITY_ID = os.getenv('CYY_ACTIVITY_ID', '11106724')                      # 阅读活动 ID，换期后按平台信息维护。
-CYY_MODULE_ID = os.getenv('CYY_MODULE_ID', '41603')                             # 任务活动未提供模块 ID 时使用的配置。
-CYY_SIGN_ACTIVITY_ID = _env_int('CYY_SIGN_ACTIVITY_ID', 10609053, 1)            # 签到活动 ID。
-CYY_WITHDRAW_ID = _env_int('CYY_WITHDRAW_ID', 13109571, 1)                      # 兑现活动 ID。
-CYY_LOTTERY_ID = os.getenv('CYY_LOTTERY_ID', 'baae103051104c234c7408')          # 抽奖活动 ID。
-
-# ============================================================================
-# 03 · 平台地址、协议常量与接口路径
-# ============================================================================
-
-CYY_BASE = 'https://cyy.nmgcyy.com.cn'                                          # 草原云 App 接口域名。
-CYY_API_BASE = 'https://ya.iyunxh.com'                                          # 活动平台接口域名。
-CYY_H5_DOMAIN = 'https://nmgrb.y-h5.iyunxh.com'                                 # 活动页面来源域名。
-CYY_APP_ID = 'nmgrb'                                                            # 活动平台应用标识。
-CYY_APPKEY = 'c17eb7a4cfa2d9fe5d1b4a078b017117'                                 # 协议要求的应用参数，用于活动签名。
-CYY_T_ID = '2433'                                                               # 活动平台租户标识。
-LOGIN_URL = CYY_BASE + '/member/login/memberLogin'                              # App 账号密码登录接口。
-DEVICE_DT_URL = CYY_API_BASE + '/api/aosbase/_auth_dt'                          # 设备身份初始化接口。
-APPUSER_INIT_URL = CYY_API_BASE + '/api/aosbase/_auth_appuserinit'              # 使用 App 身份兑换活动平台身份。
-SIGN_TIMES_URL = CYY_API_BASE + '/api/aossignin/user_times'                     # 查询当日签到次数与状态。
-SIGN_URL = CYY_API_BASE + '/api/aossignin/ac_sub'                               # 提交签到。
-USER_INFO_URL = CYY_API_BASE + '/api/aosbase/user_info'                         # 查询用户信息与金币余额。
-OPTIONP_LIST_URL = CYY_API_BASE + '/api/aoslearnfoot/_optionp_list'             # 查询阅读活动的任务选项。
-OPTIONP_DETAIL_URL = CYY_API_BASE + '/api/aoslearnfoot/optionp_detail'          # 查询指定任务选项的详情。
-TASK_LIST_URL = CYY_API_BASE + '/api/aosbasemodule/_task_list'                  # 分页查询任务列表与完成状态。
-TASK_CREATE_URL = CYY_API_BASE + '/api/aosbasemodule/task_create'               # 创建任务记录。
-TASK_DONE_URL = CYY_API_BASE + '/api/aosbasemodule/task_done'                   # 提交任务完成。
-ADD_FOOTPRINT_URL = CYY_BASE + '/fcpublic/Memberfootprint/addfootprint'         # 提交 App 阅读足迹。
-COMPLETE_READING_URL = CYY_BASE + '/fcpublic/yundian/complateReading'           # 上报 App 阅读完成。
-CAPTCHA_GET_URL = CYY_API_BASE + '/api/basemodule/_captcha_get'                 # 获取验证图片与相关参数。
-CAPTCHA_CHECK_URL = CYY_API_BASE + '/api/basemodule/_captcha_check'             # 提交验证数据供服务端校验。
-# 兑换业务验证凭证。
-CAPTCHA_VERIFY_URL = CYY_API_BASE + '/api/aosbasemodule/intelverifcode_check'
-LOTTERY_TIMES_URL = CYY_API_BASE + '/api/aoslottery/ac_lottery_times'           # 查询可用抽奖次数。
-LOTTERY_SUB_URL = CYY_API_BASE + '/api/aoslottery/ac_sub'                       # 提交一次抽奖。
-# 查询兑现档位的静态 JSON。
-WITHDRAW_PACKAGE_URL = CYY_API_BASE + f'/api/static_3/aosbasemodule/_withdrawal_package_show/{CYY_WITHDRAW_ID}.json'
-WITHDRAW_SUB_URL = CYY_API_BASE + '/api/aosbasemodule/withdrawal_sub'           # 提交兑现申请。
-# 活动页面请求使用的客户端标识。
-CYY_USER_AGENT = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
-                  'AppleWebKit/605.1.15 (KHTML, like Gecko) TMAppName/caoyuanyun '
-                  'TMAppName/caoyuanyun tm_language/zh-cn')
-CYY_APP_USER_AGENT = 'TMProject/4.7.0 (iPhone; iOS 17.0; Scale/3.00)'           # App 阅读接口使用的客户端标识。
-CAPTCHA_AES_KEY = '7Pf0cfZPHy1L7PS2PfCfP8r2BGi461LG'.encode()                   # 既有验证协议使用的加密参数。
-CAPTCHA_AES_IV = '8RsVKSCH8mQ4l7cu'.encode()                                    # 既有验证协议使用的初始化向量。
-TC_CHARSET = 'abcdefhijkmnprstwxyz2345678'                                      # TransCode 随机字符串的协议字符集。
-
-
-def get_read_seconds():
-    """从配置区间随机选择等待秒数，并按开关应用阅读时长下限。"""
-    value = random.randint(*CYY_READ_SECONDS)
-    return value if CYY_ALLOW_FAST_READ else max(value, CYY_MIN_READ_SECONDS)
-
-
-# ============================================================================
-# 04 · App 请求加解密与身份字段
-# ============================================================================
-
-def _md5(text: str) -> str:
-    """计算 UTF-8 文本的 MD5 十六进制摘要，与登录协议保持一致。"""
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
-
-
-def _b64encode_str(text: str) -> str:
-    """将 UTF-8 文本编码为 Base64 字符串。"""
-    return base64.b64encode(text.encode("utf-8")).decode("utf-8")
-
-
-def _random_string(n: int = 16) -> str:
-    """使用登录协议规定的字符集生成随机字符串。"""
-    return "".join(random.choice(TC_CHARSET) for _ in range(n))
-
-
-class TransCode:
-    """封装草原云 App 登录协议的请求加密与响应解密。
-
-    算法：AES-128-CBC + PKCS7；加密 JSON 后输出 Base64 密文。
-    timestamp 为毫秒时间戳字符串，random_num 为本次请求的随机字符串。
-
-    请求密钥与初始化向量：
-        key = md5(base64(timestamp) + md5(random_num))[:16]
-        iv  = md5(base64(random_num) + md5(timestamp))[:16]
-    响应密钥与初始化向量：
-        key = md5(base64(timestamp) + md5(timestamp))[:16]
-        iv  = md5(random_num)[:16]
-
-    请求和响应使用不同的派生公式；头部参数须与本次加解密保持配套。
-    """
-
-    def __init__(self):
-        """生成本次请求的毫秒时间戳、随机数和协议校验字段。"""
-        self.timestamp = str(int(time.time() * 1000))
-        self.random_num = _random_string(16)
-        self.tmencryptkey = _md5(
-            _b64encode_str(_md5(self.timestamp) + self.random_num) + self.random_num
-        )
-
-    def headers(self) -> Dict[str, str]:
-        """生成登录协议要求的 tm* 请求头。"""
-        return {
-            "tmencrypt": "1",
-            "tmtimestamp": self.timestamp,
-            "tmrandomnum": self.random_num,
-            "tmencryptkey": self.tmencryptkey,
-            "tmtimestampnew": self.timestamp,
-            "tmrandomnumnew": self.random_num,
-            "tmencryptkeynew": self.tmencryptkey,
-        }
-
-    def encrypt(self, data: Any) -> str:
-        """序列化并加密请求数据，返回 Base64 密文。"""
-        if isinstance(data, (dict, list)):
-            plaintext = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
-        else:
-            plaintext = str(data)
-
-        key = _md5(_b64encode_str(self.timestamp) + _md5(self.random_num))[:16]
-        iv = _md5(_b64encode_str(self.random_num) + _md5(self.timestamp))[:16]
-
-        cipher = AES.new(key.encode("utf-8"), AES.MODE_CBC, iv.encode("utf-8"))
-        ct = cipher.encrypt(pad(plaintext.encode("utf-8"), AES.block_size))
-        return base64.b64encode(ct).decode("utf-8")
-
-    def decrypt(self, ciphertext: str) -> Any:
-        """按响应协议解密密文，解析并返回 JSON 数据。"""
-        key = _md5(_b64encode_str(self.timestamp) + _md5(self.timestamp))[:16]
-        iv = _md5(self.random_num)[:16]
-
-        cipher = AES.new(key.encode("utf-8"), AES.MODE_CBC, iv.encode("utf-8"))
-        pt = unpad(cipher.decrypt(base64.b64decode(ciphertext)), AES.block_size)
-        return json.loads(pt.decode("utf-8"))
-
-
-def _gen_device_num() -> str:
-    """生成 16 位十六进制设备编号。"""
-    return secrets.token_hex(8)
-
-
-def _gen_mac_no() -> str:
-    """生成协议字段使用的 32 位大写十六进制编号。"""
-    return secrets.token_hex(16).upper()
-
-
-def extract_token(data: Any) -> Optional[str]:
-    """兼容多种登录响应结构，提取首个有效的身份 token。"""
-    if not isinstance(data, dict):
-        return None
-
-    candidates = [
-        data.get("token"),
-        data.get("accessToken"),
-        data.get("access_token"),
-        data.get("jwt"),
+def _pure_aes_cbc_encrypt(plaintext: bytes) -> bytes:
+    """纯python AES-256-CBC (无 pycryptodome 时兜底, 兼容 CryptoJS)"""
+    SBOX = [
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
     ]
+    RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
 
-    inner = data.get("data")
-    if isinstance(inner, dict):
-        candidates.extend([
-            inner.get("token"),
-            inner.get("accessToken"),
-            inner.get("access_token"),
-            inner.get("jwt"),
-        ])
+    def _xtime(a):
+        a = (a << 1) & 0xFF
+        return a ^ 0x1B if a & 0x100 else a
 
-        user = inner.get("user")
-        if isinstance(user, dict):
-            candidates.extend([
-                user.get("token"),
-                user.get("accessToken"),
-                user.get("access_token"),
-                user.get("jwt"),
-            ])
+    def _expand_key(key):
+        nk, nr = 8, 14
+        w = [[key[4*i+j] for j in range(4)] for i in range(nk)]
+        for i in range(nk, 4*(nr+1)):
+            temp = w[i-1][:]
+            if i % nk == 0:
+                temp = temp[1:] + temp[:1]
+                temp = [SBOX[b] for b in temp]
+                temp[0] ^= RCON[i//nk - 1]
+            elif nk > 6 and i % nk == 4:
+                temp = [SBOX[b] for b in temp]
+            w.append([w[i-nk][j] ^ temp[j] for j in range(4)])
+        return w
 
-    for item in candidates:
-        if item and item != "null":
-            return str(item)
+    def _block_encrypt(block, w):
+        state = [[block[4*j+i] for j in range(4)] for i in range(4)]
+        def ark(r):
+            for i in range(4):
+                for j in range(4):
+                    state[i][j] ^= w[r*4+j][i]
+        def sb():
+            for i in range(4):
+                for j in range(4):
+                    state[i][j] = SBOX[state[i][j]]
+        def sr():
+            for i in range(1, 4):
+                state[i] = state[i][i:] + state[i][:i]
+        def mc():
+            for j in range(4):
+                col = [state[i][j] for i in range(4)]
+                state[0][j] = _xtime(col[0]) ^ (_xtime(col[1]) ^ col[1]) ^ col[2] ^ col[3]
+                state[1][j] = col[0] ^ _xtime(col[1]) ^ (_xtime(col[2]) ^ col[2]) ^ col[3]
+                state[2][j] = col[0] ^ col[1] ^ _xtime(col[2]) ^ (_xtime(col[3]) ^ col[3])
+                state[3][j] = (_xtime(col[0]) ^ col[0]) ^ col[1] ^ col[2] ^ _xtime(col[3])
+        w = _expand_key(CAPTCHA_AES_KEY)
+        ark(0)
+        for rnd in range(1, 14):
+            sb(); sr(); mc(); ark(rnd)
+        sb(); sr(); ark(14)
+        return b"".join(bytes([state[i][j] for j in range(4)]) for i in range(4))
 
-    return None
+    # PKCS7 pad
+    pad_len = 16 - (len(plaintext) % 16)
+    data = plaintext + bytes([pad_len]) * pad_len
+    w = _expand_key(CAPTCHA_AES_KEY)
+    out = b""
+    iv = CAPTCHA_AES_IV
+    for i in range(0, len(data), 16):
+        block = bytes(data[i+j] ^ iv[j] for j in range(16))
+        enc = _block_encrypt(block, w)
+        out += enc
+        iv = enc
+    return out
 
 
-def extract_member_id(raw_login: Any) -> int:
-    """从当前或旧版登录响应中提取 member_id；无法识别时返回 0。"""
-    if not isinstance(raw_login, dict):
-        return 0
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
 
-    # 账号密码登录：直接从解密数据的 member_info 提取会员标识。
-    member = raw_login.get("member_info")
-    if isinstance(member, dict):
-        try:
-            return int(member.get("member_id") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    # 兼容旧响应：从 data.member_info 提取会员标识。
-    inner = raw_login.get("data")
-    if not isinstance(inner, dict):
-        return 0
-    member = inner.get("member_info")
-    if isinstance(member, dict):
-        try:
-            return int(member.get("member_id") or 0)
-        except (TypeError, ValueError):
-            return 0
-    return 0
-
-
-# ============================================================================
-# 05 · 活动平台签名与请求头
-# ============================================================================
-
-def md5(text: str) -> str:
-    """计算活动平台签名使用的 UTF-8 文本 MD5 摘要。"""
+def md5(text):
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-def guid32() -> str:
-    """生成活动平台使用的 32 位随机字母数字字符串。"""
+def guid32():
+    """前端 $u.guid(32,false): 32位随机字符串"""
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     return "".join(random.choice(alphabet) for _ in range(32))
 
 
-def get_aas_key(appkey: str) -> str:
-    """按偶数位、奇数位重排 appkey，再计算活动平台签名所需的摘要。"""
+def get_aas_key(appkey):
+    """getAASkey(appkey) = md5(偶数位 + 奇数位)"""
     if not appkey:
         return ""
     even = "".join(appkey[i] for i in range(0, len(appkey), 2))
@@ -538,2516 +234,2730 @@ def get_aas_key(appkey: str) -> str:
     return md5(even + odd)
 
 
-def urlencode_component(value: Any) -> str:
-    """按活动前端规则编码参数值，将空格转为 +。"""
-    text = quote(str(value), safe="~")
-    text = text.replace("!", "%21").replace("'", "%27").replace("(", "%28").replace(")", "%29") \
-        .replace("*", "%2A").replace("%20", "+")
-    return text
+def urlencode_component(value):
+    """前端 urlencode: encodeURIComponent 后把 !'()* 转 %XX, 空格转 +, ~ 转 %7E"""
+    s = urllib.parse.quote(str(value), safe="~")
+    s = s.replace("!", "%21").replace("'", "%27").replace("(", "%28").replace(")", "%29") \
+         .replace("*", "%2A").replace("%20", "+").replace("~", "%7E")
+    return s
 
 
-def ksort(params: Dict[str, Any]) -> Dict[str, Any]:
-    """按参数名称升序返回字典，用于构造稳定的签名输入。"""
+def ksort(params):
     return {k: params[k] for k in sorted(params.keys())}
 
 
-def obj_to_query(params: Dict[str, Any], leading_qmark: bool = False) -> str:
-    """按键名排序并编码参数，拼接为查询字符串。"""
+def obj_to_query(params, leading_qmark=False):
+    """前端 objToQueryParams: a=b&c=d, 不编码? 前端是拼好后整体作为字符串再求md5, 键值要urlencode"""
     parts = []
     for k in sorted(params.keys()):
         parts.append(k + "=" + urlencode_component(params[k]))
-    query = "&".join(parts)
-    return ("?" if leading_qmark else "") + query
+    q = "&".join(parts)
+    return ("?" if leading_qmark else "") + q
 
 
-def make_signature() -> str:
-    """生成活动平台请求签名。
+# ---------------------------------------------------------------------------
+# 代理 (每次运行自动获取)
+# ---------------------------------------------------------------------------
 
-    签名包含应用标识、随机数、毫秒时间戳及摘要，应在发送请求时重新生成。
-    """
-    aaskey = get_aas_key(CYY_APPKEY)
-    nonce = guid32()
-    ts = int(time.time() * 1000)
-    sig = md5(CYY_APP_ID + nonce + str(ts) + aaskey)
-    return f"{CYY_APP_ID};{nonce};{ts};{sig}"
+PROXY_API = ("http://api.xiequ.cn/VAD/GetIp.aspx?act=getturn51&uid=102538"
+             "&vkey=CF5CBBA534E412A67377834BE6A9FBE7&num=1&time=6&plat=1"
+             "&re=0&type=7&so=1&group=51&ow=1&spl=1&addr=&db=1")
 
 
-def iyunxh_headers(
-    access_token: str,
-    user_id: int,
-    access_api_dt: str,
-) -> Dict[str, str]:
-    """组合活动平台的用户、设备、租户与客户端请求头。"""
+def fetch_proxy(timeout=20):
+    """从代理 API 获取一个代理, 返回 ip:port 或 None"""
+    req = urllib.request.Request(PROXY_API, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace").strip()
+        if not raw or ":" not in raw:
+            print("    [warn] 代理接口返回异常: %s" % raw[:100])
+            return None
+        return raw.split("\n")[0].strip()
+    except Exception as e:
+        print("    [warn] 获取代理失败: %s" % e)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 原生App tm_encrypt_data 加解密 (Frida hook 还原, 4.7.0)
+# 算法:
+#   tmencryptkey = md5( base64(md5(ts)+rnd) + rnd )
+#   aes_key = md5( base64(ts)+md5(rnd) )[:16]      # 请求加密 key
+#   aes_iv  = md5( base64(rnd)+md5(ts) )[:16]      # 请求加密 iv
+#   resp_key = md5( base64(ts)+md5(ts) )[:16]      # 响应解密 key
+#   resp_iv  = md5( rnd )[:16]                     # 响应解密 iv
+# ---------------------------------------------------------------------------
+
+def tm_md5(s):
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+
+def tm_b64(s):
+    return base64.b64encode(s.encode("utf-8")).decode("ascii")
+
+
+def tm_random_string(n=16):
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(random.choice(alphabet) for _ in range(n))
+
+
+def tm_build_headers(ts=None, rnd=None):
+    """生成 memberLogin 需要的动态 header"""
+    ts = ts or str(int(time.time() * 1000))
+    rnd = rnd or tm_random_string()
+    tmencryptkey = tm_md5(tm_b64(tm_md5(ts) + rnd) + rnd)
     return {
-        "Access-Token": access_token,
-        "Access-User-Id": str(user_id),
-        "Access-T-Id": CYY_T_ID,
-        "Access-T-Id-In": CYY_T_ID,
-        "Access-Api-Unique-Token": "1",
-        "Access-Wxclient-Type": "wx_app",
-        "Access-Api-Signature": make_signature(),
-        "Access-Api-Dt": access_api_dt,
-        "Content-Type": "application/json",
-        "User-Agent": CYY_USER_AGENT,
-        "Origin": CYY_H5_DOMAIN,
-        "Referer": CYY_H5_DOMAIN + "/",
+        "tmencrypt": "1",
+        "tmtimestamp": ts,
+        "tmrandomnum": rnd,
+        "tmencryptkey": tmencryptkey,
     }
 
 
-# ============================================================================
-# 06 · 业务接口基础调用
-# ============================================================================
-
-def signin_times(account: str, headers: Dict[str, str]) -> Dict[str, Any]:
-    """查询签到状态和当天剩余次数。"""
-    sign_headers = dict(headers)
-    sign_headers["X-Requested-With"] = "com.innermongoliadaily.activity"
-    url = f"{SIGN_TIMES_URL}?{urlencode({'activity_id': CYY_SIGN_ACTIVITY_ID})}"
-    return api_get(account, url, sign_headers)
-
-
-def signin(account: str, headers: Dict[str, str]) -> Dict[str, Any]:
-    """提交一次签到请求，返回原始业务响应。"""
-    sign_headers = dict(headers)
-    sign_headers["X-Requested-With"] = "com.innermongoliadaily.activity"
-    return api_post(account, SIGN_URL, sign_headers, {
-        "id": CYY_SIGN_ACTIVITY_ID,
-        "afs_tokenid": "",
-        "collect_info": "",
-        "longitude": 0,
-        "latitude": 0,
-    })
-
-
-def lottery_times(account: str, headers: Dict[str, str]) -> Dict[str, Any]:
-    """查询当前抽奖活动的剩余次数。"""
-    url = f"{LOTTERY_TIMES_URL}?{urlencode({'id': CYY_LOTTERY_ID})}"
-    return api_get(account, url, headers)
-
-
-def get_user_info(account: str, headers: Dict[str, str]) -> Dict[str, Any]:
-    """查询活动平台用户信息，供金币余额解析使用。"""
-    return api_get(account, USER_INFO_URL, headers)
-
-
-def get_optionp_list(account: str, headers: Dict[str, str]) -> Dict[str, Any]:
-    """查询配置阅读活动下服务器提供的任务选项列表。"""
-    url = f"{OPTIONP_LIST_URL}?{urlencode({'activity_id': CYY_ACTIVITY_ID})}"
-    return api_get(account, url, headers)
-
-
-def get_optionp_detail(account: str, headers: Dict[str, str], option_id: Any) -> Dict[str, Any]:
-    """查询指定任务选项的详情和完成数量。"""
-    url = f"{OPTIONP_DETAIL_URL}?{urlencode({'id': option_id})}"
-    return api_get(account, url, headers)
-
-
-def task_create(account: str, headers: Dict[str, str], task_id: Any) -> Dict[str, Any]:
-    """为指定任务创建记录，返回服务器分配的任务记录信息。"""
-    return api_post(account, TASK_CREATE_URL, headers, {"task_id": task_id})
-
-
-def task_done(
-    account: str,
-    headers: Dict[str, str],
-    task_record_id: str,
-    afs_tokenid: str = "",
-) -> Dict[str, Any]:
-    """提交任务完成请求及当前业务的验证凭证。"""
-    return api_post(account, TASK_DONE_URL, headers, {
-        "task_record_id": task_record_id,
-        "collect_info": "",
-        "afs_tokenid": afs_tokenid,
-        "device_token": "",
-    })
-
-
-def add_foot_print(
-    account: str,
-    app_user_token: str,
-    member_id: int,
-    article_id: int,
-    title: str,
-    news_url: str,
-) -> Dict[str, Any]:
-    """向 App 接口提交文章阅读足迹。
-
-    请求使用 App 身份和登录协议的 tm* 字段；足迹受理不等于任务已完成。
-    """
-    param = {"h5url": news_url, "type": 1}
-    body = {
-        "app_id": "fcinformation",
-        "native": 1,
-        "src": "NewsI004WKDetailViewController",
-        "paramStr": json.dumps(param, ensure_ascii=False),
-        "title": title,
-        "pic": "",
-        "member_id": member_id,
-        "intro": " ",
-        "article_id": article_id,
-        "article_type": "1",
-        "wwwFolder": "wwwFolder",
-    }
-    # tm* 请求头使用 TransCode 的时间戳与随机数派生规则。
-    # 时间戳、随机数及派生参数必须保持配套，不能随意替换。
-    tc = TransCode()
-    headers = {
-        "token": app_user_token,
-        "User-Agent": CYY_APP_USER_AGENT,
-        **tc.headers(),
-    }
-    return api_post(account, ADD_FOOTPRINT_URL, headers, body)
-
-
-def complete_reading(
-    account: str,
-    app_user_token: str,
-    member_id: int,
-    article_id: int,
-) -> Dict[str, Any]:
-    """向 App 接口上报文章阅读完成信号。
-
-    接口受理后，仍需查询活动平台的任务状态确认最终完成结果。
-    """
-    headers = {
-        "token": app_user_token,
-        "guid": str(uuid.uuid4()),
-        "User-Agent": CYY_APP_USER_AGENT,
-    }
-    return api_post(account, COMPLETE_READING_URL, headers, {
-        "content_id": article_id,
-        "member_id": member_id,
-    })
-
-
-# ============================================================================
-# 07 · 验证接入与图片处理
-# ============================================================================
-
-def solve_captcha(account: str, headers: Dict[str, str]) -> str:
-    """使用既有验证适配器取得服务端确认的 afs_tokenid。
-
-    流程：获取图片 → 计算候选位置 → 提交校验 → 换取业务验证凭证。
-    对应接口：_captcha_get → _captcha_check → intelverifcode_check。
-    图片使用当前账号的会话与代理；候选位置仅供校验，不保证验证成功。
-    """
-    if not HAS_PIL:
-        raise RuntimeError("需要 pillow/numpy 才能自动求解滑块(pip install pillow numpy)")
-
-    def _aes_cbc_encrypt(plaintext: bytes) -> bytes:
-        """按既有验证协议对提交数据执行 AES-CBC 加密。"""
-        if HAS_CRYPTO:
-            cipher = AES.new(CAPTCHA_AES_KEY, AES.MODE_CBC, CAPTCHA_AES_IV)
-            return cipher.encrypt(pad(plaintext, 16))
-        raise VerificationBlocked("缺少 pycryptodome，不能执行验证")
-
-    def _aes_encrypt_b64(obj: Any, url_quote: bool = False) -> str:
-        """将验证数据序列化、加密并编码为 Base64，按需进行 URL 编码。"""
-        text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        value = base64.b64encode(_aes_cbc_encrypt(text)).decode()
-        return quote(value) if url_quote else value
-
-    def _captcha_random_string(n: int) -> str:
-        """生成验证请求使用的随机字符串。"""
-        alphabet = "twxyz2345678"
-        return "".join(random.choice(alphabet) for _ in range(n))
-
-    def _find_gap(bg_img: Any, block_img: Any) -> Tuple[int, int, Any]:
-        """用透明度掩码加权相似度及亮度低谷计算横向候选位置。
-
-        返回相似度最大位置、亮度候选位置和各位置得分；结果仅供后续服务端校验。
-        """
-        bg = np.asarray(bg_img.convert("RGB"), dtype=np.float64)
-        rgba = np.asarray(block_img.convert("RGBA"), dtype=np.float64)
-        alpha = rgba[:, :, 3:4] / 255.0
-        piece = rgba[:, :, :3]
-        bw = rgba.shape[1]
-        h, width = bg.shape[0], bg.shape[1]
-        scores = []
-        for x in range(0, width - bw + 1):
-            win = bg[:, x:x + bw]
-            m = alpha
-            num = (m * piece * win).sum()
-            d1 = (m * piece * piece).sum()
-            d2 = (m * win * win).sum()
-            scores.append(num / math.sqrt(d1 * d2) if d1 > 0 and d2 > 0 else 0.0)
-        x_max = int(np.argmax(scores))
-        colmean = bg.mean(axis=(0, 2))
-        from numpy.lib.stride_tricks import sliding_window_view
-        sw = sliding_window_view(colmean, min(bw, 20)).mean(axis=1)
-        x_bright = int(np.argmin(sw))
-        return x_max, x_bright, scores
-
-    def _build_track(target_x: float, width: int) -> List[Dict[str, Any]]:
-        """按既有协议构造位置与时间采样序列，最多保留 100 个点。"""
-        track = []
-        x = 0.0
-        accel = random.uniform(1.4, 1.8)
-        decel_start = target_x * 0.72
-        while x < target_x - 0.5 and len(track) < 99:
-            if x < decel_start:
-                v = accel + random.uniform(-0.2, 0.2)
-                x += v * 1.0
-            else:
-                x += max(0.2, accel * (target_x - x) / (target_x - decel_start + 1)) + random.uniform(-0.15, 0.15)
-            track.append({"x": round(x, 1), "y": 0, "time": 100})
-        if track:
-            track[-1]["x"] = target_x
-        else:
-            track.append({"x": target_x, "y": 0, "time": 100})
-        return track
-
-    referer = CYY_H5_DOMAIN + "/module-study/pass-detail/pass-detail"
-    now = int(time.time())
-    params = {"once": _captcha_random_string(10), "referer": referer,
-              "timestamp": now, "type": "1"}
-    sig = _aes_encrypt_b64(params, url_quote=True)
-    url = CAPTCHA_GET_URL + "?" + urlencode({
-        "once": params["once"], "referer": referer,
-        "timestamp": now, "type": "1", "signature": sig})
-
-    get_resp = api_get(account, url, headers)
-    if get_resp.get("code") not in ("0", 0):
-        raise RuntimeError("获取验证码失败: %s" % json_preview(get_resp, 300))
-    data = get_resp.get("data") or {}
-    token = data.get("token")
-    bg_url = data.get("background")
-    blk_url = data.get("block")
-    if not token or not bg_url or not blk_url:
-        raise RuntimeError("验证码数据不完整: %s" % json_preview(data, 300))
-
-    # 验证图片通过当前账号的统一请求层下载，使用相同会话和代理。
-    bg = Image.open(BytesIO(_download_captcha_image(bg_url)))
-    blk = Image.open(BytesIO(_download_captcha_image(blk_url)))
-
-    x_max, x_bright, scores = _find_gap(bg, blk)
-    bg_w = bg.width
-    candidates = [("ncc_max", x_max), ("bright_min", x_bright),
-                  ("ncc_min", int(np.argmin(scores)))]
-    for name, x in candidates:
-        if x + 60 > bg_w - 1:
-            continue
-        log_event("verification", "正在校验验证候选", "RUNNING")
-        track = _build_track(x, bg_w)
-        payload = {"x": x, "width": bg_w, "track": track}
-        enc = _aes_encrypt_b64(payload)
-        check_body = {"token": token, "data": enc,
-                      "referer": referer, "type": "1"}
-        check_resp = api_post(account, CAPTCHA_CHECK_URL, headers, check_body)
-        if check_resp.get("code") in ("0", 0) and safe_data(check_resp).get("result"):
-            validate = safe_data(check_resp).get("token") or ""
-            log_event("verification", "图形验证已通过，继续校验活动凭证")
-            verify_resp = api_post(account, CAPTCHA_VERIFY_URL, headers, {
-                "validate": validate, "verif_type": 3,
-                "afs_uuid": "", "source": "yundian"})
-            if verify_resp.get("code") in ("0", 0):
-                tokenid = safe_data(verify_resp).get("tokenid") or ""
-                log_event("verification", "活动验证接口已通过", "SUCCESS")
-                return str(tokenid)
-            log_event("verification", "活动凭证校验未通过：" + api_message(verify_resp), "WARN")
-        else:
-            log_event("verification", "当前候选校验未通过：" + api_message(check_resp), "WARN")
-    raise RuntimeError("全部候选位置验证失败")
-
-
-def _jl_accounts():
-    """解析蛟龙服务账号配置，每行使用账号与密码组成一组。"""
-    raw = (os.getenv("JL_ACCOUNT") or "").strip()
-    out = []
-    for line in raw.replace("\r", "").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        parts = re.split(r"[&|,]", line)
-        if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
-            out.append((parts[0].strip(), parts[1].strip()))
-    return out
-
-
-def _norm_proxy(s):
-    """补齐代理协议前缀，生成 HTTP、HTTPS 共用的 requests 代理配置。"""
-    s = (s or "").strip().strip("'\"")
-    if not s:
-        return None
-    if "://" not in s:
-        s = "http://" + s
-    return {"http": s, "https": s}
-
-
-# ============================================================================
-# 08 · 日志脱敏、时间与通用响应处理
-# ============================================================================
-
-_TL = threading.local()                                                         # 线程局部账号上下文，避免不同账号相互覆盖。
-_PRINT_LOCK = threading.RLock()                                                 # 串行输出日志，避免并发文本交错。
-_SECRET_LOCK = threading.RLock()                                                # 保护敏感值登记集合。
-_SECRETS = set()                                                                # 仅用于输出脱敏的敏感值集合。
-_STOP_EVENT = threading.Event()                                                 # 运行中断标记，阻止后续请求与等待。
-
-
-def register_secret(value):
-    """登记需要脱敏的敏感值，供统一日志与报告输出使用。"""
-    if value and len(str(value)) >= 3:
-        with _SECRET_LOCK:
-            _SECRETS.add(str(value))
-
-
-def mask(value):
-    """生成手机号或其他标识的简短脱敏展示文本。"""
-    value = str(value or '')
-    if not value:
-        return '-'
-    if re.fullmatch(r'\+?\d{6,20}', value):
-        return '***' + value[-4:]
-    return '***' if len(value) < 8 else value[:3] + '***' + value[-3:]
-
-
-def redact(value):
-    """隐藏已登记凭证及常见敏感字段，过滤手机号、代理认证和带凭证的 URL。"""
-    text = str(value or '')
-    with _SECRET_LOCK:
-        secrets_to_hide = sorted(_SECRETS, key=len, reverse=True)
-    for secret in secrets_to_hide:
-        text = text.replace(secret, '[已隐藏]')
-    text = re.sub(r'(?<!\d)(1\d{10})(?!\d)', lambda m: mask(m.group()), text)
-    text = re.sub(r'(?i)([?&](?:token|fc_token|access_token|password|app_user_token)=)[^&#\s]+', r'\1[已隐藏]', text)
-    text = re.sub(r'(?i)((?:https?|socks5h?)://)[^\s/@]+:[^\s/@]+@', r'\1***@', text)
-    text = re.sub(r'(?<![\w/])[^\s:@/]+:[^\s@/]+@([^\s/]+)', r'***@\1', text)
-    text = re.sub(r'(?i)((?:password|access_token|app_user_token|afs_tokenid|token|signature|PUSH_PLUS_TOKEN)[\"\']?\s*[:=]\s*)[\"\']?[^\s,}\"\']+', r'\1[已隐藏]', text)
-    return text
-
-
-def _print(*args, **kwargs):
-    """通过统一脱敏入口输出日志，使用线程锁避免多账号输出交错，并默认实时刷新。"""
-    with _PRINT_LOCK:
-        kwargs.setdefault('flush', True)
-        builtins.print(*(redact(arg) for arg in args), **kwargs)
-
-
-LOG_STATUS_LABELS = {
-    'INFO': '信息', 'RUNNING': '进行中', 'WAITING': '等待', 'WARN': '提醒',
-    'SUCCESS': '成功', 'PARTIAL': '部分完成', 'FAILED': '失败',
-    'BLOCKED': '受阻', 'UNKNOWN': '待确认', 'SKIPPED': '跳过',
-}
-LOG_STEP_LABELS = {
-    'startup': '启动', 'config': '配置', 'account': '账号', 'proxy': '代理',
-    'auth': '登录', 'signin': '签到', 'tasks': '阅读任务', 'lottery': '抽奖',
-    'gold': '金币', 'withdraw': '提现', 'execution': '执行', 'summary': '汇总',
-    'push': '推送', 'verification': '验证',
-}
-
-
-def _log_clean(value):
-    """清理日志中的终端控制序列、控制字符和双向文本标记。
-
-    清理前后分别脱敏，防止敏感值被控制字符拆分后进入输出。
-    """
-    text = redact('' if value is None else str(value))
-    text = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', text)
-    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
-    text = text.replace('\r\n', '\n').replace('\r', '\n')
-    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]', '', text)
-    # 控制字符可能把敏感值拆开，清理后再次脱敏，再拆分输出行。
-    return redact(text)
-
-
-def _log_duration(elapsed):
-    """将有限、非负的耗时转换为中文秒数；无效耗时返回 None。"""
-    if (isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
-            and math.isfinite(elapsed) and elapsed >= 0):
-        return f'{elapsed:.1f} 秒'
-    return None
-
-
-def log_event(step, message, status='INFO', ctx=None, index=None, total=None, elapsed=None):
-    """按时间、账号、中文步骤和状态生成统一日志前缀。
-
-    每行都保留上下文；同一事件一次打印并实时刷新，避免并发日志交错。
-    进度状态只用于展示，未知状态按待确认处理。
-    """
-    ctx = ctx if ctx is not None else current_context()
-    index = index if index is not None else getattr(ctx, 'index', None)
-    total = total if total is not None else getattr(ctx, 'total', None)
-    try:
-        timestamp = now_text().rsplit(' ', 1)[-1]
-    except ValueError:
-        timestamp = datetime.now(timezone(timedelta(hours=8))).strftime('%H:%M:%S')
-    scope = '系统'
-    if ctx is not None or index is not None:
-        progress = f'{index}/{total}' if total else str(index or '-')
-        account = f' {mask(ctx.account)}' if ctx is not None else ''
-        scope = f'账号 {progress}{account}'
-    step_label = _log_clean(LOG_STEP_LABELS.get(str(step), str(step))).replace('\n', ' ')
-    status_label = LOG_STATUS_LABELS.get(str(status).upper(), '待确认')
-    prefix = f'[{timestamp}] [{scope}] [{step_label}] [{status_label}] '
-    lines = _log_clean(message).splitlines() or ['']
-    duration = _log_duration(elapsed)
-    if duration:
-        lines[-1] += f'（耗时 {duration}）'
-    # 整条事件一次打印；多行也都有账号前缀，且不会与其他账号交错。
-    _print('\n'.join(prefix + line for line in lines), flush=True)
-
-
-def _log_value(value, limit=180):
-    """将允许展示的标量转换为简短诊断文本，隐藏敏感值并限制长度。"""
-    if value is None:
-        return '未知'
-    if isinstance(value, bool):
-        return '是' if value else '否'
-    if not isinstance(value, (str, int, float, Decimal)):
-        return None
-    text = _log_clean(value).replace('\n', ' ').strip()
-    return text if len(text) <= limit else text[:limit] + '…'
-
-
-def _log_counts(counts):
-    """按固定顺序生成成功、部分完成、失败、受阻、待确认和跳过的中文统计。"""
-    counts = counts if isinstance(counts, dict) else {}
-    values = []
-    for key in ('SUCCESS', 'PARTIAL', 'FAILED', 'BLOCKED', 'UNKNOWN', 'SKIPPED'):
-        value = counts.get(key, 0)
-        count = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else '未知'
-        values.append(f'{LOG_STATUS_LABELS[key]} {count}')
-    return ' / '.join(values)
-
-
-def _log_details(name, result):
-    """按业务白名单提取可展示的诊断信息，避免输出完整响应对象。
-
-    异常子项最多展示 5 条，其余只提示数量；字段值统一清理、脱敏并截断。
-    """
-    data = result.get('data') if isinstance(result, dict) else None
-    data = data if isinstance(data, dict) else {}
-    fields = {
-        'signin': [('activity_id', '活动'), ('server_code', '服务端代码'),
-                   ('after_signed', '签到标记'), ('proof', '确认来源'),
-                   ('legacy_quota_success_ignored', '已兼容旧误判缓存')],
-        'tasks': [('attempted', '本轮尝试'), ('confirmed', '已确认完成')],
-        'lottery': [('confirmed_draws', '已确认次数'), ('attempts', '累计提交'),
-                    ('remaining', '剩余次数'), ('known_reported_gold', '接口报告金币'),
-                    ('unknown_reward_draws', '奖励未知次数')],
-        'withdraw': [('price', '申请金额'), ('needed_gold', '所需金币'),
-                     ('application_accepted', '申请已受理')],
-    }
-    proof_labels = {'query_signed_flag': '状态查询明确标记',
-                    'query_daily_count': '本期签到日计数查询',
-                    'submit_signed_flag': '提交响应明确标记',
-                    'already_signed_message': '接口明确已签到',
-                    'submit_success_message': '接口明确签到成功'}
-    details = []
-    values = []
-    for key, label in fields.get(name, []):
-        if key in data:
-            value = proof_labels.get(data[key], data[key]) if key == 'proof' and isinstance(data[key], str) else data[key]
-            rendered = _log_value(value)
-            if rendered is not None:
-                values.append(f'{label}={rendered}')
-    if values:
-        details.append('；'.join(values))
-    if name == 'signin':
-        for key, label in [('before_query', '本次状态查询'), ('submit_response', '签到提交回执'),
-                           ('after_query', '复核状态查询')]:
-            snapshot = data.get(key)
-            if not isinstance(snapshot, dict):
-                if key == 'submit_response' and data.get('write_started'):
-                    details.append('签到提交回执：旧记录未保存业务字段；本次未重复提交')
-                continue
-            fields = snapshot.get('data_fields')
-            fields = [field for field in fields if isinstance(field, str)
-                      and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', field)][:40] if isinstance(fields, list) else []
-            values = [f'code={_log_value(snapshot.get("code"))}',
-                      f'data类型={_log_value(snapshot.get("data_type"))}',
-                      'data字段=' + (','.join(fields) or '空')]
-            for field in ('gold', 'times', 'day_remain'):
-                rendered = _log_value(snapshot[field]) if field in snapshot else '未返回'
-                values.append(f'{field}={rendered or "字段格式异常"}')
-            details.append(label + '：' + '；'.join(values))
-    if isinstance(data.get('counts'), dict):
-        details.append('明细统计：' + _log_counts(data['counts']))
-    if result.get('status') in ('FAILED', 'UNKNOWN', 'BLOCKED', 'PARTIAL'):
-        for key, label in [('server_message', '服务器'), ('query_error', '查询原因')]:
-            rendered = _log_value(data[key]) if key in data else None
-            if rendered and rendered != result.get('message'):
-                details.append(f'{label}：{rendered}')
-    items = data.get('items') if isinstance(data.get('items'), list) else []
-    problems = [item for item in items if isinstance(item, dict)
-                and item.get('status') in ('FAILED', 'UNKNOWN', 'BLOCKED', 'PARTIAL')]
-    for item in problems[:5]:
-        evidence = item.get('data') if isinstance(item.get('data'), dict) else item
-        task_id = _log_value(item.get('task_id', evidence.get('task_id')))
-        label = '任务 ' + task_id if task_id and task_id != '未知' else '子项'
-        message = _log_value(item.get('message', ''), 240) or '缺少结果说明'
-        details.append(f'{label} [{LOG_STATUS_LABELS[item["status"]]}] {message}')
-    if len(problems) > 5:
-        details.append(f'另有 {len(problems) - 5} 个异常子项，请查看任务记录')
-    return details
-
-
-def log_step_result(ctx, name, result, elapsed=None):
-    """将步骤结果与受限诊断明细合并，按统一日志格式输出并按需附加耗时。"""
-    message = result.message
-    duration = _log_duration(elapsed)
-    if duration:
-        message += f'（耗时 {duration}）'
-    lines = [message] + ['  ' + line for line in _log_details(name, result.as_dict())]
-    log_event(name, '\n'.join(lines), result.status, ctx=ctx)
-
-
-def json_preview(data, limit=800):
-    """序列化、脱敏并截断数据，生成用于诊断的安全预览文本。"""
-    try:
-        text = json.dumps(data, ensure_ascii=False)
-    except Exception:
-        text = str(data)
-    return redact(text)[:limit]
-
-
-def to_float(value):
-    """尝试转换为浮点数；无法转换时返回 0.0。"""
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def safe_data(resp):
-    """安全提取响应中的字典型 data，其他结构返回空字典。"""
-    data = resp.get('data') if isinstance(resp, dict) else None
-    return data if isinstance(data, dict) else {}
-
-
-def api_ok(resp, app=False):
-    """按对应接口的业务成功码判断响应，传输异常不视为成功。"""
-    return isinstance(resp, dict) and not resp.get('_transport_error') and str(resp.get('code')) == ('200' if app else '0')
-
-
-def api_message(resp):
-    """从响应中提取并脱敏错误说明，限制展示长度。"""
-    if not isinstance(resp, dict):
-        return '响应格式异常'
-    return redact(resp.get('msg') or resp.get('message') or resp.get('_transport_error') or '缺少业务响应')[:240]
-
-
-def business_timezone():
-    """取得配置的业务时区；上海时区缺少数据库时使用 UTC+8 回退。"""
-    try:
-        return ZoneInfo(CYY_TIMEZONE)
-    except (ZoneInfoNotFoundError, ValueError):
-        if CYY_TIMEZONE == 'Asia/Shanghai':
-            return timezone(timedelta(hours=8))
-        raise ValueError('CYY_TIMEZONE 无效或缺少时区数据')
-
-
-def now_text():
-    """返回业务时区下的当前时间文本。"""
-    return datetime.now(business_timezone()).strftime('%Y-%m-%d %H:%M:%S')
-
-
-def sleep(seconds):
-    """执行可被中断信号唤醒的等待，拒绝无效等待时长。"""
-    if seconds < 0 or not math.isfinite(seconds):
-        raise ValueError('等待时间无效')
-    if _STOP_EVENT.wait(seconds):
-        raise InterruptedError('运行已中止')
-
-
-# ============================================================================
-# 09 · 步骤结果与账号独立上下文
-# ============================================================================
-
-@dataclass
-class StepResult:
-    """保存单个业务步骤的结构化结果。
-
-    状态区分成功、部分完成、失败、跳过、受阻和待确认，避免以流程结束代替业务成功。
-    """
-    status: str
-    message: str
-    data: Dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self):
-        """规范并校验状态名称，对结果说明统一脱敏。"""
-        self.status = str(self.status).upper()
-        if self.status not in {'SUCCESS', 'PARTIAL', 'FAILED', 'SKIPPED', 'BLOCKED', 'UNKNOWN'}:
-            raise ValueError('非法业务结果状态')
-        self.message = redact(self.message)
-
-    def as_dict(self):
-        """将步骤状态、说明和证据数据转换为报告使用的字典。"""
-        return {'status': self.status, 'message': self.message, 'data': self.data}
-
-
-def aggregate_steps(items, label='任务'):
-    """按各步骤的实际状态计算汇总结果。
-
-    待确认状态优先保留；部分成功与全部成功分别统计，跳过项不参与成功条件判断。
-    """
-    active = [item for item in items if item.status != 'SKIPPED']
-    counts = {status: sum(item.status == status for item in items) for status in (
-        'SUCCESS', 'PARTIAL', 'FAILED', 'SKIPPED', 'BLOCKED', 'UNKNOWN')}
-    if not active:
-        status = 'SKIPPED'
-    elif any(item.status == 'UNKNOWN' for item in active):
-        status = 'UNKNOWN'
-    elif all(item.status == 'SUCCESS' for item in active):
-        status = 'SUCCESS'
-    elif any(item.status in ('SUCCESS', 'PARTIAL') for item in active):
-        status = 'PARTIAL'
-    elif any(item.status == 'BLOCKED' for item in active):
-        status = 'BLOCKED'
-    else:
-        status = 'FAILED'
-    return StepResult(status, f'{label}：成功 {counts["SUCCESS"]}，失败 {counts["FAILED"]}，'
-                      f'受阻 {counts["BLOCKED"]}，待确认 {counts["UNKNOWN"]}，跳过 {counts["SKIPPED"]}',
-                      {'counts': counts, 'items': [item.as_dict() for item in items]})
-
-
-@dataclass
-class AccountContext:
-    """保存单个账号独享的运行上下文。
-
-    包含两套身份、Session、代理、验证凭证、业务日期和步骤结果。
-    账号序号与总数用于日志展示；上下文随工作线程绑定，不共享认证或抽奖状态。
-    """
-    account: str
-    password: str = field(default='', repr=False)
-    index: int = 0
-    store: Any = field(default=None, repr=False)
-    app_token: str = field(default='', repr=False)
-    member_id: int = 0
-    access_token: str = field(default='', repr=False)
-    user_id: int = 0
-    device_token: str = field(default='', repr=False)
-    headers: Dict[str, str] = field(default_factory=dict, repr=False)
-    verification_token: str = field(default='', repr=False)
-    verification_tokens: Dict[str, str] = field(default_factory=dict, repr=False)
-    used_verification_tokens: set = field(default_factory=set, repr=False)
-    session: Any = field(default=None, repr=False)
-    proxies: Any = field(default=None, repr=False)
-    results: Dict[str, StepResult] = field(default_factory=dict)
-    business_date: str = field(default_factory=lambda: datetime.now(business_timezone()).date().isoformat())
-    auth_generation: int = 0
-    proxy_lease: Any = field(default=None, repr=False)
-    total: int = 0
-
-    def __post_init__(self):
-        """登记敏感值，并为账号准备独立 Session 和状态存储。"""
-        register_secret(self.account)
-        register_secret(self.password)
-        if self.session is None:
-            self.session = requests.Session()
-            self.session.trust_env = CYY_TRUST_ENV
-        if self.store is None:
-            self.store = StateStore(CYY_STATE_DIR / 'operations.sqlite3')
-
-
-@contextmanager
-def bind_context(ctx):
-    """临时绑定当前线程的账号上下文，并在退出时恢复之前的绑定。"""
-    previous = getattr(_TL, 'context', None)
-    previous_proxy = getattr(_TL, 'proxies', None)
-    _TL.context = ctx
-    _TL.proxies = ctx.proxies
-    try:
-        yield ctx
-    finally:
-        _TL.context = previous
-        _TL.proxies = previous_proxy
-
-
-def current_context():
-    """返回当前线程绑定的账号上下文；未绑定时返回 None。"""
-    return getattr(_TL, 'context', None)
-
-
-def _px():
-    """取得当前账号的代理配置，未绑定账号时使用线程局部配置。"""
-    ctx = current_context()
-    return ctx.proxies if ctx is not None else getattr(_TL, 'proxies', None)
-
-
-def _set_px(proxies):
-    """同步更新当前线程及账号上下文的代理配置。"""
-    _TL.proxies = proxies
-    ctx = current_context()
-    if ctx is not None:
-        ctx.proxies = proxies
-
-
-# ============================================================================
-# 10 · 断点状态与跨进程运行锁
-# ============================================================================
-
-class StateStore:
-    """使用 SQLite 保存业务进度与操作证据。
-
-    记录按账号摘要、业务日期、活动和操作标识隔离，不保存密码或临时身份凭证。
-    本地记录用于恢复与防止重复提交，不能替代服务端状态核实。
-    """
-    def __init__(self, path):
-        """准备状态目录和业务操作表。"""
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
-            connection.execute('''CREATE TABLE IF NOT EXISTS operations (
-                account TEXT, day TEXT, activity TEXT, kind TEXT, opkey TEXT,
-                status TEXT NOT NULL, payload TEXT NOT NULL, updated TEXT NOT NULL,
-                PRIMARY KEY (account, day, activity, kind, opkey))''')
-
-    @contextmanager
-    def _connect(self):
-        """创建事务连接，配置忙等待，并确保退出时关闭数据库。"""
-        connection = sqlite3.connect(str(self.path), timeout=20)
-        try:
-            connection.execute('PRAGMA busy_timeout=20000')
-            with connection:
-                yield connection
-        finally:
-            connection.close()
-
-    def _key(self, ctx, kind, key, activity):
-        """生成账号、日期、活动、操作类型与操作标识组成的隔离键。"""
-        return (hashlib.sha256(ctx.account.encode()).hexdigest(), ctx.business_date,
-                str(activity), str(kind), str(key))
-
-    def get(self, ctx, kind, key, activity=''):
-        """读取指定操作的状态与证据；没有记录时返回 None。"""
-        with self._connect() as connection:
-            row = connection.execute('SELECT status,payload FROM operations WHERE '
-                                     'account=? AND day=? AND activity=? AND kind=? AND opkey=?',
-                                     self._key(ctx, kind, key, activity)).fetchone()
-        return {'status': row[0], 'data': json.loads(row[1])} if row else None
-
-    def put(self, ctx, kind, key, status, data=None, activity=''):
-        """清理敏感字段后，在事务中写入或更新操作状态。"""
-        def clean(value):
-            """递归过滤敏感字段，并对字符串证据执行脱敏。"""
-            if isinstance(value, dict):
-                return {str(k): clean(v) for k, v in value.items() if not re.search(
-                    r'password|token|signature|secret|proxy|credential', str(k), re.I)}
-            if isinstance(value, (list, tuple)):
-                return [clean(v) for v in value]
-            return redact(value) if isinstance(value, str) else value
-        payload = json.dumps(clean(data or {}), ensure_ascii=False, default=str)
-        with self._connect() as connection:
-            connection.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?,?) '
-                               'ON CONFLICT(account,day,activity,kind,opkey) DO UPDATE SET '
-                               'status=excluded.status,payload=excluded.payload,updated=excluded.updated',
-                               (*self._key(ctx, kind, key, activity), str(status), payload, now_text()))
-
-
-def _pid_alive(pid):
-    """辅助检查指定进程是否仍存在，兼容 Windows 与类 Unix 系统。"""
-    if pid == os.getpid():
-        return True
-    if os.name == 'nt':
-        import ctypes
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-        if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return True
-        return ctypes.windll.kernel32.GetLastError() == 5
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-_RUN_LOCK_GUARD = threading.RLock()                                             # 保护本进程内的运行锁登记。
-_RUN_LOCK_PATHS = set()                                                         # 本进程当前占用的锁路径。
-
-
-class RunLock:
-    """通过操作系统占用锁阻止账号或代理节点被同时使用。
-
-    锁文件可以长期保留；上下文退出或进程结束后释放占用。
-    同一状态目录下的脚本副本共享锁保护。
-    """
-    def __init__(self, path):
-        """准备锁文件路径及当前占用标识。"""
-        self.path = Path(path)
-        self.owned = False
-        self.nonce = secrets.token_hex(16)
-        self.file = None
-        self.key = str(self.path.resolve()).casefold() if os.name == 'nt' else str(self.path.resolve())
-
-    def __enter__(self):
-        """取得进程内与操作系统锁，占用冲突时明确报错。"""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with _RUN_LOCK_GUARD:
-            if self.key in _RUN_LOCK_PATHS:
-                raise RuntimeError('已有运行正在处理该账号，请等待结束')
-            _RUN_LOCK_PATHS.add(self.key)
-        try:
-            self.file = self.path.open('a+b')
-            self.file.seek(0, os.SEEK_END)
-            if not self.file.tell():
-                self.file.write(b'\0')
-                self.file.flush()
-            self.file.seek(0)
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.owned = True
-            self.file.seek(1)
-            self.file.truncate()
-            self.file.write(json.dumps({'pid': os.getpid(), 'nonce': self.nonce}).encode())
-            self.file.flush()
-            return self
-        except (OSError, RuntimeError):
-            if self.file is not None:
-                self.file.close()
-                self.file = None
-            self.owned = False
-            with _RUN_LOCK_GUARD:
-                _RUN_LOCK_PATHS.discard(self.key)
-            raise RuntimeError('已有运行正在处理该账号，或运行锁不可用') from None
-
-    def __exit__(self, exc_type, exc, tb):
-        """释放操作系统占用并关闭文件，清理当前进程的锁登记。"""
-        if self.file is not None:
-            try:
-                if self.owned:
-                    self.file.seek(0)
-                    if os.name == 'nt':
-                        import msvcrt
-                        msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
-            finally:
-                self.file.close()
-                self.file = None
-                self.owned = False
-                with _RUN_LOCK_GUARD:
-                    _RUN_LOCK_PATHS.discard(self.key)
-
-
-# ============================================================================
-# 11 · 统一请求、重试与签名刷新
-# ============================================================================
-
-def _request(method, url, headers=None, json=None, write=False, timeout=None,
-             params=None, return_response=False, refresh=True):
-    """统一发送当前账号的 HTTP 请求并规范异常结果。
-
-    活动请求在发送时刷新签名和身份字段；只读查询允许有限重试。
-    写请求不自动重放，无法确认结果时保留待确认标记。
-    非账号请求使用临时 Session，结束时关闭连接。
-    """
-    if _STOP_EVENT.is_set():
-        raise InterruptedError('运行已中止')
-    method = method.upper()
-    ctx = current_context()
-    session = ctx.session if ctx is not None else requests.Session()
-    if ctx is None:
-        session.trust_env = CYY_TRUST_ENV
-    activity_request = urlsplit(url).hostname == urlsplit(CYY_API_BASE).hostname
-    attempts = 1 if write or method not in ('GET', 'HEAD') else CYY_QUERY_RETRIES + 1
-    auth_refreshed = False
-    try:
-        for attempt in range(attempts):
-            request_headers = requests.structures.CaseInsensitiveDict(headers or {})
-            if activity_request:
-                if ctx is not None and ctx.access_token and 'Access-Token' in request_headers:
-                    for key in ('Access-Token', 'Access-User-Id', 'Access-Api-Dt'):
-                        if key in ctx.headers:
-                            request_headers[key] = ctx.headers[key]
-                request_headers['Access-Api-Signature'] = make_signature()
-            try:
-                response = session.request(method, url, headers=request_headers,
-                                           json=json, params=params, timeout=timeout or REQUEST_TIMEOUT,
-                                           proxies=ctx.proxies if ctx is not None else _px(),
-                                           allow_redirects=return_response)
-                status = response.status_code
-                if status >= 300:
-                    result = {'code': -1, 'msg': f'HTTP {status}', '_http_status': status,
-                              '_transport_error': f'HTTP {status}', '_uncertain': bool(write)}
-                    if not write and status in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
-                        retry_after = response.headers.get('Retry-After', '')
-                        try:
-                            wait = min(max(float(retry_after), 0), 30)
-                        except (ValueError, TypeError):
-                            wait = min(2 ** attempt + random.random(), 10)
-                        sleep(wait)
-                        continue
-                    return result
-                if return_response:
-                    return response
-                try:
-                    result = response.json()
-                except (ValueError, TypeError):
-                    return {'code': -1, 'msg': '响应不是有效 JSON', '_transport_error': '响应解析失败',
-                            '_http_status': status, '_uncertain': bool(write)}
-                if not isinstance(result, dict):
-                    return {'code': -1, 'msg': '响应必须是 JSON 对象', '_transport_error': '响应结构异常',
-                            '_http_status': status, '_uncertain': bool(write)}
-                result = dict(result)
-                result['_http_status'] = status
-                configured_expired = {x.strip() for x in os.getenv('CYY_AUTH_EXPIRED_CODES', '').split(',') if x.strip()}
-                if (not write and refresh and not auth_refreshed and ctx is not None
-                        and url != APPUSER_INIT_URL and str(result.get('code')) in configured_expired):
-                    auth_refreshed = True
-                    refresh_identity(ctx)
-                    return _request(method, url, headers=request_headers, json=json, write=False,
-                                    timeout=timeout, params=params, return_response=return_response, refresh=False)
-                for key in ('access_token', 'token', 'tokenid'):
-                    register_secret(safe_data(result).get(key))
-                return result
-            except requests.RequestException as exc:
-                if not write and attempt + 1 < attempts:
-                    sleep(min(2 ** attempt + random.random(), 10))
-                    continue
-                return {'code': -1, 'msg': f'{type(exc).__name__}：请求未得到确定响应',
-                        '_transport_error': type(exc).__name__, '_uncertain': bool(write)}
-        return {'code': -1, 'msg': '查询重试次数已用完', '_transport_error': '重试耗尽', '_uncertain': bool(write)}
-    finally:
-        if ctx is None:
-            session.close()
-
-
-def api_get(account, url, headers):
-    """校验请求账号与当前上下文一致，再发送只读查询。"""
-    ctx = current_context()
-    if ctx is not None and str(account) != ctx.account:
-        raise RuntimeError('请求账号与当前上下文不一致')
-    return _request('GET', url, headers=headers)
-
-
-def api_post(account, url, headers, payload):
-    """校验请求账号与当前上下文一致，再提交一次写请求。"""
-    ctx = current_context()
-    if ctx is not None and str(account) != ctx.account:
-        raise RuntimeError('请求账号与当前上下文不一致')
-    return _request('POST', url, headers=headers, json=payload, write=True)
-
-
-# ============================================================================
-# 12 · 登录认证、验证凭证与阅读等待
-# ============================================================================
-
-def login_by_password(account, password):
-    """加密提交手机号与密码，取得 App token 和登录资料。
-
-    缺少加密依赖、登录失败或响应无有效 token 时返回明确失败信息。
-    """
+def tm_encrypt(plaintext, ts=None, rnd=None):
+    """请求体加密: AES-CBC(key,iv) PKCS7 -> base64"""
     if not HAS_CRYPTO:
-        return None, {'code': -1, 'msg': '缺少登录依赖 pycryptodome'}
-    register_secret(password)
-    tc = TransCode()
-    body = {'mobile': account, 'state': 2, 'site_code': '0' * 32, 'code': '', 'password': password,
-            'channel_sources': 'Default', 'device_num': _gen_device_num(),
-            'device_no': _gen_device_num(), 'imei_no': '', 'mac_no': _gen_mac_no()}
-    result = _request('POST', LOGIN_URL, headers={'content-type': 'application/json; charset=utf-8',
-                       'user-agent': 'okhttp/3.12.13', **tc.headers()},
-                      json={'tm_encrypt_data': tc.encrypt(body)}, write=True)
-    if str(result.get('tmencrypt')) == '1' and result.get('data'):
-        try:
-            result['data'] = tc.decrypt(result['data'])
-        except (ValueError, TypeError, KeyError):
-            return None, {'code': -1, 'msg': '登录响应解密失败'}
-    if not api_ok(result, app=True):
-        return None, result
-    data = safe_data(result)
-    token = extract_token(data) or extract_token(result)
-    if not token:
-        return None, {'code': -1, 'msg': '登录响应没有有效 token'}
-    register_secret(token)
-    return token, data
+        raise ApiError("缺少 pycryptodome, 无法账密登录(安装: pip install pycryptodome)")
+    ts = ts or str(int(time.time() * 1000))
+    rnd = rnd or tm_random_string()
+    aes_key = tm_md5(tm_b64(ts) + tm_md5(rnd))[:16]
+    aes_iv = tm_md5(tm_b64(rnd) + tm_md5(ts))[:16]
+    cipher = AES.new(aes_key.encode(), AES.MODE_CBC, aes_iv.encode())
+    return base64.b64encode(cipher.encrypt(pad(plaintext.encode("utf-8"), 16))).decode("ascii")
 
 
-def fetch_device_dt(account):
-    """初始化设备身份，并按现有协议提取 Access-Api-Dt。"""
-    device_id = str(int(time.time() * 1000)) + str(random.randint(10 ** 8, 10 ** 9 - 1))
-    result = api_get(account, DEVICE_DT_URL, {'Access-T-Id': CYY_T_ID, 'Access-T-Id-In': CYY_T_ID,
-                     'Access-Api-Unique-Token': '1', 'Access-Api-Dt': device_id, 'User-Agent': CYY_USER_AGENT})
-    if not api_ok(result):
-        raise RuntimeError('设备身份初始化失败：' + api_message(result))
-    value = result.get('data')
-    if not isinstance(value, str) or len(value) < 68:
-        raise RuntimeError('设备身份响应结构异常')
-    token = value[32:68]
-    register_secret(token)
-    return token
+def tm_decrypt(cipher_b64, ts, rnd):
+    """响应解密: AES-CBC(resp_key, resp_iv) PKCS7"""
+    if not HAS_CRYPTO:
+        raise ApiError("缺少 pycryptodome")
+    aes_key = tm_md5(tm_b64(ts) + tm_md5(ts))[:16]
+    aes_iv = tm_md5(rnd)[:16]
+    cipher = AES.new(aes_key.encode(), AES.MODE_CBC, aes_iv.encode())
+    return unpad(cipher.decrypt(base64.b64decode(cipher_b64)), 16).decode("utf-8")
 
 
-def appuser_init(account, app_user_token):
-    """用 App token 兑换活动平台 token 与 user_id。
-
-    请求体按参数排序生成签名，缺少有效用户身份时停止初始化。
-    """
-    params = {'app_user_token': app_user_token, 'appid': CYY_APP_ID, 'noncestr': guid32(),
-              'phone': '', 'portrait_url': '/images/default/head.jpg', 'timestamp': int(time.time()),
-              'user_id': 0, 'user_name': '微信用户', 'wx_openid': '', 'wx_unionid': ''}
-    params = ksort(params)
-    params['signature'] = md5(obj_to_query(params) + '&appkey=' + CYY_APPKEY)
-    result = api_post(account, APPUSER_INIT_URL, {'Access-T-Id': CYY_T_ID, 'Access-T-Id-In': CYY_T_ID,
-                     'Access-Api-Unique-Token': '1', 'Access-Wxclient-Type': 'wx_app',
-                     'Content-Type': 'application/json', 'User-Agent': CYY_USER_AGENT,
-                     'Origin': CYY_H5_DOMAIN, 'Referer': CYY_H5_DOMAIN + '/'}, params)
-    if not api_ok(result):
-        raise RuntimeError('活动身份初始化失败：' + api_message(result))
-    data = safe_data(result)
-    token = data.get('access_token')
-    user_id = (data.get('data') or {}).get('user_id') if isinstance(data.get('data'), dict) else None
-    if not token or not user_id:
-        raise RuntimeError('活动身份响应缺少 token 或 user_id')
-    register_secret(token)
-    return str(token), int(user_id)
-
-
-def refresh_identity(ctx):
-    """刷新当前账号的活动身份，并清空旧验证状态。
-
-    刷新后若 user_id 发生变化则停止，防止上下文身份不一致。
-    """
-    token, user_id = appuser_init(ctx.account, ctx.app_token)
-    if ctx.user_id and str(user_id) != str(ctx.user_id):
-        raise RuntimeError('身份刷新返回了不同用户，已停止该账号')
-    ctx.access_token, ctx.user_id = token, user_id
-    ctx.auth_generation += 1
-    ctx.verification_token = ''
-    ctx.headers = iyunxh_headers(token, user_id, ctx.device_token)
-    register_secret(token)
-
-
-class VerificationBlocked(RuntimeError):
-    """表示当前业务缺少可用验证条件或服务端未确认验证通过。"""
+class HttpError(Exception):
     pass
 
 
-def get_verification(ctx, purpose, task_id=''):
-    """取得当前账号、当前业务使用的验证凭证。
-
-    人工配置优先，并按账号和业务日期持久化使用指纹；未配置时使用既有适配器。
-    无需验证的抽奖可以返回空值；人工凭证的有效性仍由服务端校验。
-    """
-    values = ctx.verification_tokens
-    key = f'{purpose}:{task_id}' if task_id else purpose
-    value = values.get(key) or values.get(purpose)
-    if value:
-        fingerprint = hashlib.sha256(str(value).encode()).hexdigest()
-        consumed = ctx.store.get(ctx, 'verification', fingerprint, activity='verification')
-        if fingerprint in ctx.used_verification_tokens or consumed is not None:
-            raise VerificationBlocked('提供的验证凭证已经使用，请完成本次独立验证')
-        ctx.used_verification_tokens.add(fingerprint)
-        ctx.store.put(ctx, 'verification', fingerprint, 'USED', {'purpose': purpose}, activity='verification')
-        register_secret(value)
-        return str(value)
-    if purpose == 'lottery':
-        return ''
-    if not HAS_CRYPTO or not HAS_PIL:
-        raise VerificationBlocked('当前验证能力不可用，需要依赖或有效的人工验证凭证')
-    try:
-        token = solve_captcha(ctx.account, ctx.headers)
-    except InterruptedError:
-        raise
-    except Exception as exc:
-        raise VerificationBlocked(redact(str(exc))) from None
-    if not token:
-        raise VerificationBlocked('服务端未确认验证通过')
-    register_secret(token)
-    ctx.verification_token = token
-    return token
+class ApiError(Exception):
+    pass
 
 
-def _download_captcha_image(url):
-    """通过当前账号的统一请求层下载验证图片，并检查结果与大小。"""
-    response = _request('GET', url, return_response=True)
-    if isinstance(response, dict):
-        raise VerificationBlocked('验证码图片下载失败：' + api_message(response))
-    if len(response.content) > 5 * 1024 * 1024:
-        raise VerificationBlocked('验证码图片超过允许大小')
-    return response.content
+class HttpResponse:
+    def __init__(self, status, body_bytes):
+        self.status = status
+        self.body_bytes = body_bytes
+
+    def text(self):
+        return self.body_bytes.decode("utf-8", errors="ignore")
+
+    def json(self):
+        return json.loads(self.text())
 
 
-def parse_rule(rule):
-    """兼容字典或 JSON 任务规则，提取文章地址、文章 ID、标题与动作。"""
-    try:
-        rule = rule if isinstance(rule, dict) else json.loads(rule or '{}')
-    except (ValueError, TypeError):
-        return {}
-    if not isinstance(rule, dict):
-        return {}
-    news_url = str(rule.get('news_id') or '').strip()
-    match = re.search(r'ArticleDetail/?(\d+)', news_url)
-    content = rule.get('content_info') if isinstance(rule.get('content_info'), dict) else {}
-    return {'news_url': news_url, 'article_id': int(match.group(1)) if match else 0,
-            'title': content.get('title') or '', 'action': rule.get('action') or ''}
+class Http:
+    """极简 urllib 封装, 自动处理 gzip, 自动附带默认头, 支持代理"""
+
+    def __init__(self, proxy=""):
+        self.common_headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+            "Origin": H5_DOMAIN,
+            "Referer": REFERER,
+        }
+        self.proxy = proxy or ""
+
+    def _opener(self):
+        if self.proxy:
+            handler = urllib.request.ProxyHandler({"http": "http://" + self.proxy,
+                                                   "https": "http://" + self.proxy})
+            return urllib.request.build_opener(handler)
+        return urllib.request.build_opener()
+
+    def request(self, method, url, headers=None, body=None, timeout=30):
+        h = dict(self.common_headers)
+        if headers:
+            h.update(headers)
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, method=method, headers=h)
+        opener = self._opener()
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return HttpResponse(resp.status, raw)
+        except urllib.error.HTTPError as ex:
+            raw = ex.read()
+            if ex.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            return HttpResponse(ex.code, raw)
+        except urllib.error.URLError as ex:
+            raise HttpError("网络错误: %s" % ex)
+
+    def get(self, url, headers=None, timeout=30):
+        return self.request("GET", url, headers=headers, timeout=timeout)
+
+    def post(self, url, body, headers=None, timeout=30):
+        return self.request("POST", url, headers=headers, body=body, timeout=timeout)
+
+    def post_raw(self, url, data, headers=None, timeout=30):
+        """直接发送已编码的 body(表单/字符串), 不做 json.dumps"""
+        h = dict(self.common_headers)
+        if headers:
+            h.update(headers)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST", headers=h)
+        opener = self._opener()
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return HttpResponse(resp.status, raw)
+        except urllib.error.HTTPError as ex:
+            raw = ex.read()
+            if ex.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            return HttpResponse(ex.code, raw)
+        except urllib.error.URLError as ex:
+            raise HttpError("网络错误: %s" % ex)
 
 
-def simulate_read(rule, app_user_token, member_id, read_seconds=0):
-    """请求文章 HTML，并用单调时钟等待配置的阅读时长。
+# ---------------------------------------------------------------------------
+# 草原云客户端
+# ---------------------------------------------------------------------------
 
-    返回页面请求情况和实际等待秒数，不执行页面 JavaScript。
-    等待结束仅表示该步骤完成，任务是否完成仍以服务端复核为准。
-    """
-    info = parse_rule(rule)
-    seconds = read_seconds or get_read_seconds()
-    parsed_rule = rule if isinstance(rule, dict) else {}
-    try:
-        required = int(parsed_rule.get('time_limit') or 0)
-        if required > 0:
-            seconds = max(seconds, required)
-    except (TypeError, ValueError):
-        pass
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0 < seconds <= 86400:
-        raise ValueError('阅读等待时间必须在 1 秒到 24 小时之间')
-    start = time.monotonic()
-    requested = False
-    url = info.get('news_url') or ''
-    if urlsplit(url).scheme in ('http', 'https'):
-        response = _request('GET', url.split('#', 1)[0], headers={'User-Agent': CYY_APP_USER_AGENT},
-                            timeout=REQUEST_TIMEOUT, return_response=True)
-        requested = not isinstance(response, dict)
-    log_event('tasks', f'阅读等待 {seconds} 秒，完成状态将在提交后查询确认', status='WAITING')
-    deadline = start + seconds
-    while time.monotonic() < deadline:
-        sleep(min(10, max(0, deadline - time.monotonic())))
-    return {'elapsed': time.monotonic() - start, 'page_requested': requested}
+class CaoyuanClient:
+    def __init__(self, access_token="", user_id=0, device_token="",
+                 access_api_dt="", app_user_token="", member_id=0, timeout=30,
+                 proxy=""):
+        self.http = Http(proxy=proxy)
+        self.proxy = proxy
+        self.timeout = timeout
+        self.access_token = access_token
+        self.user_id = user_id
+        self._device_explicit = bool(device_token)
+        self.device_token = device_token or str(int(time.time() * 1000)) + str(
+            random.randint(10 ** 8, 10 ** 9 - 1))[:9]
+        self.access_api_dt = access_api_dt or ""   # 设备令牌, 空则启动时自动获取
+        self.app_user_token = app_user_token
+        self.phone = ""
+        self.member_id = member_id
+        self.tenant = None            # {appid, appkey, t_id, t_id_in, ...}
+        self.activity = None          # 活动配置
+        self.optionp = None           # 今日任务活动
+        self.captcha_token = ""       # 滑块验证码通过后的 token
+        self.afs_tokenid = ""         # 智能验证 tokenid
 
+    # ---------------- 租户初始化(拿 appid/appkey 签名密钥) ----------------
 
-def lottery_sub(account, headers, afs_tokenid=''):
-    """使用当前账号的身份和本次验证凭证提交一次抽奖。"""
-    uid = str(headers.get('Access-User-Id') or '')
-    device_token = 'cyy' + hashlib.md5(('lottery_device_' + uid).encode()).hexdigest()
-    return api_post(account, LOTTERY_SUB_URL, headers, {'id': CYY_LOTTERY_ID, 'verif_uuid': '',
-                    'verif_code': '', 'afs_tokenid': afs_tokenid, 'collect_info': '',
-                    'longitude': 0, 'latitude': 0, 'device_token': device_token})
+    def tenant_init(self):
+        url = "%s/api/aosbase/_auth_h5init/%s.json" % (STATIC_BASE, APP_ID)
+        r = self.http.get(url, headers={"Access-T-Id": "2433", "Access-T-Id-In": "2433"})
+        j = r.json()
+        if j.get("code") != "0":
+            raise ApiError("租户初始化失败: %s" % j.get("msg"))
+        raw = base64.b64decode(j["data"]).decode("utf-8")
+        self.tenant = json.loads(raw)
+        return self.tenant
 
+    # ---------------- 签名与请求头 ----------------
 
-# 业务处理约定：状态记录仅保存操作证据，不保存密码或会话凭证。
-# 未确认的写请求先查询服务端状态，不在恢复时自动重放。
+    def make_signature(self):
+        t = self.tenant
+        aaskey = get_aas_key(t["appkey"])
+        nonce = guid32()
+        ts = int(time.time() * 1000)
+        sig = md5(t["appid"] + nonce + str(ts) + aaskey)
+        return "%s;%s;%d;%s" % (t["appid"], nonce, ts, sig)
 
+    # ---------------- 设备令牌 (Access-Api-Dt) ----------------
 
-# 查询兑现档位的静态 JSON。
-WITHDRAW_PACKAGE_URL = (
-    f"{CYY_API_BASE}/api/static_3/aosbasemodule/_withdrawal_package_show/{CYY_WITHDRAW_ID}.json"
-)
-WITHDRAW_SUB_URL = f"{CYY_API_BASE}/api/aosbasemodule/withdrawal_sub"           # 提交兑现申请。
+    def _dt_cache_file(self):
+        """按账号(手机号)隔离 dt 缓存, 存系统临时目录(不污染脚本目录)"""
+        import tempfile
+        cache_dir = os.path.join(tempfile.gettempdir(), "cyy_dt")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+        except Exception:
+            cache_dir = os.path.dirname(os.path.abspath(__file__))
+        name = "dt_%s.txt" % (self.phone or str(self.user_id) or "default")
+        return os.path.join(cache_dir, name)
 
+    def fetch_device_dt(self, force=False):
+        """获取 Access-Api-Dt: GET /aosbase/_auth_dt -> token[32:68]
+        结构: MMDD日期(4位) + 32位hex = 36位 (App端完整值, 网页版才用 substr(32,36))
+        按账号(设备)缓存, 当天有效"""
+        if not self.tenant:
+            self.tenant_init()
+        t = self.tenant
+        device_id = self.device_token
+        url = API_BASE + "/api/aosbase/_auth_dt"
+        # 走 self.http(带代理), 保证设备令牌与后续请求同一出口 IP
+        r = self.http.get(url, headers={
+            "Access-T-Id": str(t.get("t_id", 2433)),
+            "Access-T-Id-In": str(t.get("t_id_in", 2433)),
+            "Access-Api-Unique-Token": "1",
+            "Access-Api-Dt": device_id,
+            "User-Agent": USER_AGENT,
+        }, timeout=20)
+        j = json.loads(r.text())
+        if j.get("code") not in ("0", 0):
+            raise ApiError("获取设备令牌失败: %s" % j.get("msg"))
+        token = j.get("data") or ""
+        if len(token) < 68:
+            raise ApiError("设备令牌异常(长度%d)" % len(token))
+        self.access_api_dt = token[32:68]
+        # 按账号缓存到本地(当天有效, 跨天自动更新)
+        try:
+            cache_file = self._dt_cache_file()
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(self.access_api_dt)
+        except Exception:
+            pass
+        return self.access_api_dt
 
-# ============================================================================
-# 13 · 业务状态复核与任务执行
-# ============================================================================
+    def api_headers(self):
+        t = self.tenant
+        return {
+            "Access-Token": self.access_token,
+            "Access-User-Id": str(self.user_id),
+            "Access-T-Id": str(t.get("t_id", 2433)),
+            "Access-T-Id-In": str(t.get("t_id_in", 2433)),
+            "Access-Api-Unique-Token": "1",
+            "Access-Wxclient-Type": "wx_app",
+            "Access-Api-Signature": self.make_signature(),
+            "Access-Api-Dt": self.access_api_dt,
+            "Origin": H5_DOMAIN,
+            "Referer": H5_DOMAIN + "/",
+        }
 
-def _biz_data(response):
-    """提取业务响应中的字典型 data。"""
-    data = response.get("data") if isinstance(response, dict) else None
-    return data if isinstance(data, dict) else {}
+    # ---------------- 通用请求 ----------------
 
+    def api_get(self, path, params=None):
+        url = API_BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        r = self.http.get(url, headers=self.api_headers(), timeout=self.timeout)
+        return self._check(r)
 
-def _biz_list(response):
-    """兼容 data 列表或 list/items 字段，提取业务列表。"""
-    data = response.get("data") if isinstance(response, dict) else None
-    if isinstance(data, list):
+    def api_post(self, path, body):
+        r = self.http.post(API_BASE + path, body, headers=self.api_headers(),
+                           timeout=self.timeout)
+        return self._check(r)
+
+    def _check(self, r):
+        try:
+            j = r.json()
+        except Exception:
+            raise HttpError("响应非JSON: HTTP %d, %s" % (r.status, r.text()[:200]))
+        if j.get("code") not in ("0", 0):
+            raise ApiError("%s: %s" % (j.get("code"), j.get("msg")))
+        return j.get("data")
+
+    # ---------------- 签到 ----------------
+
+    def get_signin_detail(self, activity_id=None):
+        """签到活动详情: static_3/aossignin/_ac_detail/{id}.json (含阶梯奖励/活动期)"""
+        aid = activity_id or DEFAULT_SIGNIN_ACTIVITY
+        url = "%s/api/static_3/aossignin/_ac_detail/%s.json?id=%s" % (STATIC_BASE, aid, aid)
+        r = self.http.get(url, headers=self.api_headers() if self.tenant else None,
+                          timeout=self.timeout)
+        return self._check(r)
+
+    def signin_awards(self, activity_id=None):
+        """解析签到阶梯奖励 -> {连续次数: 金币数}"""
+        try:
+            d = self.get_signin_detail(activity_id)
+        except Exception:
+            return {}
+        raw = d.get("rule") if isinstance(d, dict) else None
+        if isinstance(raw, str) and raw:
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for a in (raw.get("award") or []):
+            try:
+                gold = (a.get("award") or {}).get("gold") or {}
+                if gold.get("open"):
+                    out[int(a.get("times"))] = gold.get("value")
+            except Exception:
+                continue
+        return out
+
+    def get_signin_count(self, activity_id=None):
+        """签到人数统计: static_3/aossignin/_ac_signin_num/{id}.json"""
+        aid = activity_id or DEFAULT_SIGNIN_ACTIVITY
+        url = API_BASE + "/api/static_3/aossignin/_ac_signin_num/%s.json?id=%s" % (aid, aid)
+        r = self.http.get(url, headers=self.api_headers(), timeout=self.timeout)
+        return self._check(r)
+
+    def get_currency_total(self, content_id, module_id=SIGNIN_MODULE_ID, ctype=1):
+        """金币总额: GET /aosbase/currency_total?module_id&content_id&type"""
+        r = self.http.get(API_BASE + "/api/aosbase/currency_total?" + urllib.parse.urlencode(
+            {"module_id": module_id, "content_id": content_id, "type": ctype}),
+            headers=self.api_headers(), timeout=self.timeout)
+        return self._check(r)
+
+    def pick_signin_activity(self, candidates=None):
+        """自动挑选一个仍在活动期内的签到活动ID(每期会换)"""
+        now = int(time.time())
+        for aid in (candidates or SIGNIN_ACTIVITY_IDS):
+            try:
+                d = self.get_signin_detail(aid)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            end = int(d.get("end_time") or 0)
+            start = int(d.get("start_time") or 0)
+            if end and end < now:
+                continue                      # 已结束
+            if start and start > now:
+                continue                      # 未开始
+            return aid, d
+        return None, None
+
+    def signin(self, activity_id=None, afs_tokenid="", collect_info="",
+               longitude=0, latitude=0):
+        """每日签到: POST /aossignin/ac_sub
+        body: {id, afs_tokenid, collect_info, longitude, latitude}
+        返回: {success, gold, integral, times, coupons, lottery}"""
+        activity_id = activity_id or DEFAULT_SIGNIN_ACTIVITY
+        headers = self.api_headers()
+        headers["X-Requested-With"] = "com.innermongoliadaily.activity"
+        r = self.http.post(API_BASE + d(("bBgJWx9TWTwRDywLEC1WGFFvQUMt")), {
+            "id": int(activity_id),
+            "afs_tokenid": afs_tokenid or "",
+            "collect_info": collect_info or "",
+            "longitude": longitude or 0,
+            "latitude": latitude or 0,
+        }, headers=headers, timeout=self.timeout)
+        try:
+            j = r.json()
+        except Exception:
+            raise HttpError("签到响应非JSON: %s" % r.text()[:200])
+        if j.get("code") not in ("0", 0):
+            # 服务端 msg 常常就一句"签到失败"，把 code 一起带出来才能分辨
+            # 是「今天已签过」还是「活动结束/需要滑块/被限流」
+            raise ApiError("签到失败(code=%s): %s" % (j.get("code"), j.get("msg") or "-"))
+        return j.get("data")
+
+    def signin_times(self, activity_id=None):
+        """查询签到次数: GET /aossignin/user_times -> {all_remain, day_remain}"""
+        activity_id = activity_id or DEFAULT_SIGNIN_ACTIVITY
+        headers = self.api_headers()
+        headers["X-Requested-With"] = "com.innermongoliadaily.activity"
+        url = API_BASE + "/api/aossignin/user_times?" + urllib.parse.urlencode(
+            {"activity_id": activity_id})
+        r = self.http.get(url, headers=headers, timeout=self.timeout)
+        return self._check(r)
+
+    # ---------------- 登录 ----------------
+
+    def login_by_app_user_token(self, app_user_token, phone, user_id,
+                                user_name="", portrait_url="/images/default/head.jpg"):
+        """原生App登录后携带 app_user_token 换 access_token(与抓包一致)"""
+        self.tenant_init()
+        t = self.tenant
+        params = {
+            "app_user_token": app_user_token,
+            "appid": t["appid"],
+            "noncestr": guid32(),
+            "phone": phone,
+            "portrait_url": portrait_url,
+            "timestamp": int(time.time()),
+            "user_id": user_id,
+            "user_name": user_name,
+            "wx_openid": "",
+            "wx_unionid": "",
+        }
+        params = ksort(params)
+        sign_src = obj_to_query(params, leading_qmark=False) + "&appkey=" + t["appkey"]
+        params["signature"] = md5(sign_src)
+        data = self.api_post("/api/aosbase/_auth_appuserinit", params)
+        self.access_token = data["access_token"]
+        info = data.get("data") or {}
+        self.user_id = info.get("user_id") or self.user_id
         return data
-    if isinstance(data, dict):
-        for name in ("list", "items"):
-            if isinstance(data.get(name), list):
-                return data[name]
-    return None
 
+    # 账号密码登录: 原生App memberLogin 接口 (tm_encrypt_data AES 加密)
+    def login_by_password(self, mobile, password):
+        """直接用手机号+密码登录草原云会员, 返回 {token, member_info, access_token}
+        token = app_user_token(打卡用), access_token = iyunxh 阅读体系令牌
+        每个账号自动使用独立设备ID(未显式指定时), 保证 Access-Api-Dt 按号隔离"""
+        if not HAS_CRYPTO:
+            raise ApiError("缺少 pycryptodome, 无法账密登录(安装: pip install pycryptodome)")
 
-def _biz_int(value):
-    """解析非负整数业务值，拒绝布尔值、非有限数值与小数。"""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-        if number.is_finite() and number >= 0 and number == number.to_integral_value():
-            return int(number)
-    except Exception:
-        pass
-    return None
+        # 未指定设备时: 按账号 md5 派生固定设备ID(同号同设备, 异号异设备)
+        if not self._device_explicit:
+            h = md5(mobile)
+            self.device_token = h[:16] + h[16:32]
+        self.phone = mobile
 
+        info = self._member_login(mobile, state=2, code="", password=password)
+        return info
 
-def _biz_true(value):
-    """按既有业务字段规则识别布尔值或 1/true 文本。"""
-    return value is True or (not isinstance(value, bool) and str(value).lower() in ("1", "true"))
+    # 验证码登录: 发送短信验证码 + 验证码登录 (state=1)
+    def send_sms_code(self, mobile):
+        """发送短信验证码: POST /member/member/sendMsg (tm_encrypt_data 加密)
+        参数: {mobile, state:1, device_num, device_no, imei_no, mac_no}"""
+        if not HAS_CRYPTO:
+            raise ApiError("缺少 pycryptodome, 无法发送验证码(安装: pip install pycryptodome)")
+        if not self._device_explicit:
+            h = md5(mobile)
+            self.device_token = h[:16] + h[16:32]
+        self.phone = mobile
 
+        ts = str(int(time.time() * 1000))
+        rnd = tm_random_string()
+        headers = tm_build_headers(ts, rnd)
+        headers.update({
+            "content-type": "application/json; charset=utf-8",
+            "user-agent": "okhttp/3.12.13",
+            "accept": "*/*",
+        })
+        payload = {
+            "mobile": mobile,
+            "state": 1,
+            "device_num": self.device_token,
+            "device_no": self.device_token,
+            "imei_no": "",
+            "mac_no": d(("cz9PAgcAAHskJX1WSHs4QAByC3N+USV9UD0BTjp2A3E=")),
+        }
+        plaintext = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        encrypted = tm_encrypt(plaintext, ts, rnd)
+        body = json.dumps({"tm_encrypt_data": encrypted}, separators=(",", ":")).encode("utf-8")
+        # 发短信也必须走本账号代理, 否则手机号与服务器真实 IP 绑定落库
+        try:
+            resp = self.http.post_raw(CYY_BASE + d(("bBQcX1JXRGAPAyYHHDFWCldeVns8BQ==")),
+                                      body, headers=headers, timeout=20)
+            raw = resp.body_bytes
+        except HttpError as ex:
+            raise ApiError("sendMsg 请求失败: %s" % ex)
+        text = raw.decode("utf-8", errors="replace")
+        try:
+            j = json.loads(text)
+        except Exception:
+            raise ApiError("sendMsg 响应非JSON: %s" % text[:200])
+        if j.get("code") != 200:
+            raise ApiError("发送验证码失败: %s" % (j.get("msg") or j.get("code")))
+        print("    [OK] 验证码已发送到 %s" % mobile)
+        return j.get("data")
 
-def _biz_uncertain(response):
-    """判断响应是否存在传输异常或结果不确定标记。"""
-    if not isinstance(response, dict):
-        return True
-    return bool(response.get("_uncertain") or response.get("_transport_error"))
+    def login_by_code(self, mobile, code):
+        """短信验证码登录: 验证码登录 state=1, password 为空"""
+        if not HAS_CRYPTO:
+            raise ApiError("缺少 pycryptodome, 无法验证码登录(安装: pip install pycryptodome)")
+        if not self._device_explicit:
+            h = md5(mobile)
+            self.device_token = h[:16] + h[16:32]
+        self.phone = mobile
+        return self._member_login(mobile, state=1, code=code, password="")
 
+    def _member_login(self, mobile, state, code, password):
+        """memberLogin 加密提交 + 换 access_token 的公共流程"""
+        ts = str(int(time.time() * 1000))
+        rnd = tm_random_string()
+        headers = tm_build_headers(ts, rnd)
+        headers.update({
+            "content-type": "application/json; charset=utf-8",
+            "user-agent": "okhttp/3.12.13",
+            "accept": "*/*",
+        })
 
-def _biz_block_message(exc):
-    """将验证受阻异常转换为可展示的脱敏说明。"""
-    return api_message({"msg": str(exc), "code": "verification_required"})
+        payload = {
+            "mobile": mobile,
+            "state": state,
+            "site_code": "0" * 32,
+            "code": code,
+            "password": password,
+            "channel_sources": "Default",
+            "device_num": self.device_token,
+            "device_no": self.device_token,
+            "imei_no": "",
+            "mac_no": d(("cz9PAgcAAHskJX1WSHs4QAByC3N+USV9UD0BTjp2A3E=")),
+        }
+        plaintext = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        encrypted = tm_encrypt(plaintext, ts, rnd)
+        body = json.dumps({"tm_encrypt_data": encrypted}, separators=(",", ":")).encode("utf-8")
 
+        # 账密登录走本账号代理: 登录 IP 与后续阅读 IP 必须一致, 否则反而是"登录在 A 地、阅读在 B 地"
+        try:
+            resp = self.http.post_raw(CYY_BASE + d(("bBQcX1JXRGAOCSwMF2wUHF9SV0QDDQEiCw==")),
+                                      body, headers=headers, timeout=20)
+            raw = resp.body_bytes
+        except HttpError as ex:
+            raise ApiError("memberLogin 请求失败: %s" % ex)
+        text = raw.decode("utf-8", errors="replace")
+        try:
+            j = json.loads(text)
+        except Exception:
+            raise ApiError("memberLogin 响应非JSON: %s" % text[:200])
 
-def _biz_reward(data, option=None):
-    """优先读取明确的奖励数值字段，再兼容解析奖品标题。
+        code_ = j.get("code")
+        if code_ != 200:
+            raise ApiError("登录失败: %s" % (j.get("msg") or code_))
+        data = j.get("data")
+        try:
+            dec = tm_decrypt(data, ts, rnd)
+            info = json.loads(dec)
+        except Exception:
+            raise ApiError("memberLogin 响应解密失败: %s" % str(data)[:80])
 
-    没有奖励证据时返回 None，避免将未知奖励统计为零。
-    """
-    data = data if isinstance(data, dict) else {}
-    option = option if isinstance(option, dict) else {}
-    for payload in (data, option):
-        for field in ("reward_gold", "gold"):
-            if field in payload:
-                value = _biz_int(payload[field])
-                if value is not None:
-                    return value, field
-    for payload in (option, data):
-        for field in ("goods_title", "title"):
-            title = str(payload.get(field) or "")
-            match = re.search(r"金币[:：]?\s*(\d+)", title)
-            if match:
-                return int(match.group(1)), field
-    return None, None
+        token = info.get("token") or ""
+        member = info.get("member_info") or {}
+        if not token:
+            raise ApiError("登录响应缺少 token")
+        self.app_user_token = token
+        self.member_id = member.get("member_id") or self.member_id
+        self.phone = mobile
 
+        # 用 token 换 iyunxh access_token (阅读体系)
+        try:
+            self.tenant_init()
+            self.login_by_app_user_token(
+                token, mobile, member.get("member_id") or 0,
+                user_name=member.get("member_nickname") or "")
+            print("    access_token=%s..." % (self.access_token[:24] if self.access_token else "无"))
+        except Exception as e:
+            print("    [warn] app_user_token 换 access_token 失败: %s" % e)
+        info["access_token"] = self.access_token
+        return info
 
-def _biz_elapsed(reading):
-    """校验阅读等待证据，拒绝布尔值、负数、NaN 和无穷大时长。"""
-    if not isinstance(reading, dict) or isinstance(reading.get("elapsed"), bool):
-        return None
-    try:
-        elapsed = float(reading.get("elapsed"))
-        if 0 <= elapsed < float("inf"):
-            return elapsed
-    except (TypeError, ValueError, OverflowError):
-        pass
-    return None
+    # ---------------- 活动 / 任务 ----------------
 
+    def get_activity_detail(self, activity_id=None):
+        """static 配置: 活动详情(含 rule.time_limit 最短阅读时长等规则)"""
+        url = "%s/api/static_3/aoslearnfoot/_ac_detail/%s.json" % (
+            STATIC_BASE, activity_id or ACTIVITY_ID)
+        r = self.http.get(url, headers=self.api_headers() if self.tenant else None)
+        self.activity = self._check(r)
+        return self.activity
 
-def _biz_call(function, *args):
-    """规范业务调用返回值并隐藏异常中的敏感信息；中断异常继续向上抛出。"""
-    try:
-        response = function(*args)
-        if isinstance(response, dict):
-            return response
-        return {"code": -1, "msg": "接口响应结构异常", "_uncertain": True}
-    except InterruptedError:
-        raise
-    except Exception as exc:
-        # 异常文本可能含签名 URL 或凭证，仅记录异常类型。
-        return {"code": -1, "msg": type(exc).__name__, "_transport_error": True,
-                "_uncertain": True}
+    def activity_rule(self, activity_id=None):
+        """解析活动规则 -> dict, 关键字段: time_limit(完成任务最短阅读秒数)"""
+        try:
+            d = self.get_activity_detail(activity_id)
+        except Exception:
+            return {}
+        raw = d.get("rule") if isinstance(d, dict) else None
+        if isinstance(raw, str) and raw:
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        self.activity_rule_cache = raw
+        return raw
 
+    def time_limit(self, activity_id=None):
+        """活动要求的最短阅读秒数(默认60)"""
+        rule = self.activity_rule(activity_id)
+        try:
+            return int(rule.get("time_limit") or 60)
+        except Exception:
+            return 60
 
-def _biz_put(ctx, kind, key, status, data, activity):
-    """统一写入当前账号、当前活动的业务状态与证据。"""
-    ctx.store.put(ctx, kind, str(key), status, dict(data), activity=str(activity))
+    # ---------------- 阅读任务绑定的抽奖(第八期新增) ----------------
 
+    def activity_lottery_id(self, activity_id=None):
+        """阅读活动绑定的抽奖 UUID: 详情 other_set.lottery.id，读不到用兜底值"""
+        try:
+            d = self.get_activity_detail(activity_id)
+        except Exception:
+            d = {}
+        other = (d or {}).get("other_set") or {}
+        if isinstance(other, str):
+            try:
+                other = json.loads(other)
+            except Exception:
+                other = {}
+        lottery = (other or {}).get("lottery") or {}
+        lid = str(lottery.get("id") or "")
+        return lid if lid and lid != "0" else LOTTERY_FALLBACK_ID
 
-def _biz_write(ctx, kind, key, activity, data, phase, function, *args):
-    """在提交写请求前，先持久化待确认状态和操作阶段。
+    def lottery_times(self, lottery_id):
+        """剩余抽奖次数: GET /aoslottery/ac_lottery_times"""
+        return self.api_get("/api/aoslottery/ac_lottery_times", {"id": lottery_id})
 
-    即使进程在请求期间中断，恢复时也能先核实原操作，避免直接重复提交。
-    """
-    pending = dict(data)
-    pending.update({"phase": phase, "write_started": True})
-    # 先保存待确认状态，再发送写请求；进程中断后仍可复核。
-    _biz_put(ctx, kind, key, "UNKNOWN", pending, activity)
-    return _biz_call(function, *args), pending
+    def lottery_submit(self, lottery_id, afs_tokenid=""):
+        """抽一次奖: POST /aoslottery/ac_sub
+        code=1007 是「未中奖」的正常结果，不能当异常抛掉"""
+        r = self.http.post(API_BASE + "/api/aoslottery/ac_sub", {
+            "id": lottery_id,
+            "verif_uuid": "",
+            "verif_code": "",
+            "afs_tokenid": afs_tokenid or "",
+            "collect_info": "",
+            "longitude": 0,
+            "latitude": 0,
+            "device_token": self.device_token,
+        }, headers=self.api_headers(), timeout=self.timeout)
+        try:
+            return r.json()
+        except Exception:
+            return {"code": -1, "msg": (r.text() or "")[:120]}
 
+    def lottery_event_sub(self, lottery_id, detail=None):
+        """抽奖行为埋点 POST /api/aosstat/_event_sub
+        官方 H5 每次抽奖前必发 lotteryTake；缺这条时服务端常回 1007/etl。"""
+        d = detail or {}
+        body = {
+            "_need_stat": 0, "_need_task": 0, "_need_behavior": 1,
+            "event": "lotteryTake", "action": "take", "brief": "抽奖提交",
+            "client_type": 1, "module_id": str(d.get("m_id") or ""),
+            "content_id": d.get("id") or lottery_id, "num": 1, "duration": 0,
+            "column_id": 0, "column_title": "", "title": d.get("title") or "",
+            "device_token": self.device_token,
+            "user_id": self.user_id,
+            "user_name": self.phone or "",
+            "phone_num": _mask_phone(self.phone or ""),
+            "page_path": "module-study/pass-detail/pass-detail",
+            "version": "1.0.0", "network": "wifi",
+            "client_model": "android", "system_version": "Android 12",
+            "resolution": "", "baidu_longitude": "", "baidu_latitude": "",
+            "longitude": 0, "latitude": 0, "province": "", "city": "",
+            "area": "", "street": "", "address": "",
+        }
+        h = self.api_headers()
+        h["X-Requested-With"] = X_REQUESTED_WITH
+        h["Content-Type"] = "application/json"
+        try:
+            r = self.http.post(API_BASE + "/api/aosstat/_event_sub", body,
+                               headers=h, timeout=self.timeout)
+            return self._check(r)
+        except Exception:
+            return None
 
-def get_task_list(account, headers, module_id, activity_id):
-    """分页获取任务并按 ID 去重，限制查询页数。
+    def draw_lottery(self, activity_id=None, max_draws=None):
+        """把阅读任务换来的抽奖次数抽完 -> (次数, 金币, 奖品列表)"""
+        lid = self.activity_lottery_id(activity_id)
+        if not lid:
+            print("    [*] 抽奖: 本期活动未绑定抽奖")
+            return 0, 0, []
+        try:
+            t = self.lottery_times(lid)
+        except Exception as e:
+            print("    [warn] 抽奖次数查询失败: %s" % e)
+            return 0, 0, []
+        if not isinstance(t, dict):
+            return 0, 0, []
+        remain = int(t.get("show_remain") or t.get("day_remain") or t.get("all_remain") or 0)
+        if remain <= 0:
+            print("    [*] 抽奖: 当前无剩余次数")
+            return 0, 0, []
+        limit = max_draws or LOTTERY_MAX_DRAWS
+        n = min(remain, limit)
+        draws, gold, prizes = 0, 0, []
+        print("    [*] 抽奖: 剩余 %d 次，开始抽" % n)
+        remain_before = remain
+        # 抽奖活动详情（埋点用 m_id / title；取不到用本期默认 40602）
+        _lot_detail = {}
+        try:
+            _u = "%s/api/static_3/aoslottery/_ac_detail/%s.json?id=%s" % (STATIC_BASE, lid, lid)
+            _lr = self.http.get(_u, headers={"Access-T-Id": "2433", "Access-T-Id-In": "2433"})
+            _lot_detail = (_lr.json() or {}).get("data") or {}
+        except Exception:
+            _lot_detail = {}
+        for i in range(1, n + 1):
+            # 抽奖前埋点：官方 H5 每次必发；缺了服务端回 1007/etl 但仍扣次数
+            try:
+                self.lottery_event_sub(lid, _lot_detail)
+            except Exception:
+                pass
+            resp = self.lottery_submit(lid, self.afs_tokenid or "")
+            if str(os.environ.get("CYY_DEBUG_LOTTERY", "0")).strip().lower() in ("1", "true", "on"):
+                print("    [debug] 抽奖原始响应: %s" % json.dumps(resp, ensure_ascii=False)[:600])
+            code = str(resp.get("code"))
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            option = data.get("option") if isinstance(data.get("option"), dict) else {}
+            if not option and data.get("goods_title"):
+                option = data
+            # 1007 + msg=etl 是「未中奖」，次数已消耗，不算失败
+            if code == "1007":
+                _m = str(resp.get("msg") or "")
+                if "none times" in _m or "无次数" in _m:
+                    print("    [!] 第 %d 次抽奖: 次数不足(%s)，停止本次抽奖" % (i, _m))
+                    break
+                draws += 1
+                prizes.append("未中奖")
+                print("    [*] 第 %d 次抽奖: 未中奖(%s)" % (i, _m))
+                time.sleep(0.8)
+                continue
+            if code != "0":
+                print("    [x] 第 %d 次抽奖失败: %s/%s" % (i, code, resp.get("msg") or ""))
+                break
+            title = str(option.get("goods_title") or option.get("title") or "")
+            m = re.search(r"金币[:：]?\s*(\d+)", title)
+            g = int(m.group(1)) if m else 0
+            draws += 1
+            gold += g
+            prizes.append(title or "未中奖")
+            print("    [OK] 第 %d 次抽奖: %s" % (i, title or "未中奖"))
+            time.sleep(0.8)
+        try:
+            t2 = self.lottery_times(lid) or {}
+            after = int(t2.get("show_remain") or t2.get("day_remain") or t2.get("all_remain") or -1)
+            print("    [*] 抽奖次数: %d -> %s (本次抽 %d)" % (remain_before, after, draws))
+            if after >= 0 and after == remain_before and draws > 0:
+                print("    [!] 次数未变化: 抽奖请求没有真正消耗次数，结果不可信")
+        except Exception:
+            pass
+        return draws, gold, prizes
 
-    重复页面、列表结构异常或总数矛盾会明确标记，不能把截断列表当作完整结果。
-    """
-    page_size = max(1, min(int(CYY_PAGE_SIZE), 100))
-    max_pages = max(1, min(int(CYY_MAX_PAGES), 100))
-    tasks, seen = [], set()
-    for page in range(max_pages):
-        url = TASK_LIST_URL + "?" + urlencode({
-            "offset": page * page_size, "count": page_size,
+    def get_optionp_list(self, activity_id=None):
+        """获取进行中的任务活动(每日阅读任务列表)"""
+        return self.api_get("/api/aoslearnfoot/_optionp_list",
+                            {"activity_id": activity_id or ACTIVITY_ID})
+
+    def get_module_point(self, module_id, activity_id):
+        """查询活动积分余额: GET /aosbasemodule/module-point/self"""
+        try:
+            return self.api_get("/api/aosbasemodule/module-point/self",
+                                {"module_id": module_id, "activity_id": activity_id})
+        except Exception:
+            return None
+
+    def report_event(self, event, action, brief, module_id, content_id=0,
+                     duration=0, title="", page_path="module-study/home/home",
+                     need_stat=1, need_task=0):
+        """行为埋点: POST /aosstat/_event_sub (上报阅读时长/签到等)
+        need_task=1 表示该行为会触发任务统计(签到提交 signinTake 就是 1)"""
+        body = {
+            "_need_stat": need_stat, "_need_task": need_task, "_need_behavior": 1,
+            "event": event, "action": action, "brief": brief,
+            "client_type": 1, "module_id": str(module_id),
+            "content_id": content_id, "num": 1, "duration": duration,
+            "column_id": 0, "column_title": "", "title": title,
+            "device_token": self.device_token,
+            "user_id": self.user_id,
+            "user_name": self.phone or "",
+            "phone_num": self.phone or "",
+            "page_path": page_path, "version": "1.0.0", "network": "wifi",
+            "client_model": "android", "system_version": "Android 12",
+            "resolution": "", "baidu_longitude": "", "baidu_latitude": "",
+            "longitude": 0, "latitude": 0, "province": "", "city": "",
+            "area": "", "street": "", "address": "",
+        }
+        h = self.api_headers()
+        h["X-Requested-With"] = X_REQUESTED_WITH
+        h["Content-Type"] = "application/json"
+        try:
+            r = self.http.post(API_BASE + "/api/aosstat/_event_sub", body,
+                               headers=h, timeout=self.timeout)
+            return self._check(r)
+        except Exception:
+            return None
+
+    def get_optionp_detail(self, option_id):
+        return self.api_get("/api/aoslearnfoot/optionp_detail", {"id": option_id})
+
+    def get_task_list(self, module_id, activity_id, offset=0, count=30):
+        return self.api_get("/api/aosbasemodule/_task_list", {
+            "offset": offset, "count": count,
             "module_id": module_id, "activity_id": activity_id,
         })
-        response = _biz_call(api_get, account, url, headers)
-        if not api_ok(response):
-            response = dict(response)
-            response["_partial_data"] = tasks
-            return response
-        batch = _biz_list(response)
-        if batch is None or any(not isinstance(item, dict) for item in batch):
-            return {"code": -1, "msg": "任务列表结构异常", "_partial_data": tasks}
-        added = 0
-        for item in batch:
-            task_id = item.get("id")
-            if task_id is None or isinstance(task_id, bool) or not str(task_id).strip():
-                return {"code": -1, "msg": "任务缺少有效 ID", "_partial_data": tasks}
-            identity = str(task_id)
-            if identity not in seen:
-                seen.add(identity)
-                tasks.append(item)
-                added += 1
-        total = _biz_int(_biz_data(response).get("total"))
-        if total is None:
-            total = _biz_int(response.get("total"))
-        if total is not None and total < len(tasks):
-            return {"code": 0, "data": tasks, "_pagination_complete": False,
-                    "msg": "任务总数与返回列表不一致，未判定全部取完", "_pages": page + 1}
-        if not batch or (total is not None and len(tasks) == total) or len(batch) < page_size:
-            return {"code": 0, "data": tasks, "_pagination_complete": True,
-                    "_pages": page + 1}
-        if not added:
-            return {"code": 0, "data": tasks, "_pagination_complete": False,
-                    "msg": "服务器重复返回同一页，已停止翻页", "_pages": page + 1}
-    return {"code": 0, "data": tasks, "_pagination_complete": False,
-            "msg": "已达到分页上限，列表可能不完整", "_pages": max_pages}
 
+    def task_create(self, task_id):
+        return self.api_post("/api/aosbasemodule/task_create", {"task_id": task_id})
 
-def get_gold(account, headers):
-    """返回已确认的非负金币余额；查询失败或字段异常时返回 None。"""
-    response = _biz_call(get_user_info, account, headers)
-    if not api_ok(response):
-        return None
-    return _biz_int(_biz_data(response).get("gold"))
+    def task_done(self, task_record_id, afs_tokenid="", collect_info=""):
+        return self.api_post("/api/aosbasemodule/task_done", {
+            "task_record_id": task_record_id,
+            "collect_info": collect_info,
+            "afs_tokenid": afs_tokenid,
+            "device_token": self.device_token,
+        })
 
+    def get_user_info(self):
+        return self.api_get("/api/aosbase/user_info")
 
-def _signin_snapshot(response):
-    """保存签到查询或提交响应的业务字段快照。
+    # ---------------- 阅读足迹打卡(cyy 草原云侧) ----------------
 
-    保留原脚本关注的 gold、times、day_remain 等数值以及明确状态；字段缺失与零值分开记录。
-    仅保存受限字段名称和业务白名单，不复制原始响应或密码、token 等凭证值。
-    """
-    response = response if isinstance(response, dict) else {}
-    raw_data = response.get("data")
-    data = raw_data if isinstance(raw_data, dict) else {}
-    code = response.get("code")
-    raw_message = response.get("msg") or response.get("message")
-    message = (api_message(response) if raw_message is None or isinstance(raw_message, (str, int, float, bool))
-               else "响应消息格式异常")
-    snapshot = {"code": redact(str(code))[:40] if isinstance(code, (str, int)) else None,
-                "message": message,
-                "data_type": "missing" if "data" not in response else type(raw_data).__name__,
-                "data_fields": sorted(name for name in data
-                                      if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name))[:40]}
-    # 只保留原脚本关心的业务数值与明确状态，绝不复制原始响应或凭证。
-    for name in ("gold", "times", "day_remain", "show_remain", "day_times", "total_times"):
-        if name in data:
-            snapshot[name] = _biz_int(data[name])
-    for name in ("is_signin", "is_signed", "has_signin", "signed"):
-        if name in data:
-            value = str(data[name]).strip().lower()
-            snapshot[name] = True if value in ("1", "true") else False if value in ("0", "false") else None
-    return snapshot
+    # ---------------- 文章页真实上报链路(2026-10 第七期抓包还原) ----------------
+    #  打开文章(WebView) -> informationInfoFront -> addfootprint -> incNum
+    #  -> 停留满 rule.time_limit(60s) -> complateReading -> editPoint(加积分)
+    # --------------------------------------------------------------------------
 
+    def add_footprint(self, article_id, title, news_url="", article_type="1"):
+        """阅读足迹打卡: POST /fcpublic/Memberfootprint/addfootprint
+        真实App为 x-www-form-urlencoded + okhttp 4.7.6 + tm 头"""
+        if not self.app_user_token:
+            raise ApiError("缺少 app_user_token, 无法打卡(用 --app-user-token 传入)")
+        param_str = json.dumps({"ext_url": 0, "information_id": 0, "pic_type": 0},
+                               separators=(",", ":"), ensure_ascii=False)
+        form = {
+            "article_id": article_id,
+            "member_id": self.member_id,
+            "title": title or "",
+            "intro": title or "",
+            "app_id": "fcinformation",
+            "native": 1,
+            "paramStr": param_str,
+            "article_type": article_type,
+        }
+        ts = str(int(time.time() * 1000))
+        headers = {
+            "token": self.app_user_token,
+            "user-agent": OKHTTP_UA,
+            "tmencrypt": "1",
+            "tmencryptkey": secrets.token_hex(16),
+            "tmrandomnum": tm_random_string(),
+            "tmtimestamp": ts,
+            "content-type": "application/x-www-form-urlencoded",
+        }
+        r = self.http.post_raw(CYY_BASE + "/fcpublic/Memberfootprint/addfootprint",
+                               urllib.parse.urlencode(form, encoding="utf-8"),
+                               headers=headers, timeout=self.timeout)
+        try:
+            j = r.json()
+        except Exception:
+            raise HttpError("打卡响应异常: HTTP %d" % r.status)
+        if j.get("code") == 500 and "重复" in (j.get("msg") or ""):
+            return {"footprint_id": "", "repeat": True}   # 已打过卡, 视为成功
+        if j.get("code") != 200:
+            raise ApiError("打卡失败: %s" % j.get("msg"))
+        return j.get("data")
 
-def _signin_state(response):
-    """优先解析明确的签到标记；冲突或无效时返回 None。
+    def inc_num(self, article_id, words="scan_num", matrix_id=0):
+        """文章浏览量+1: POST /fcinformation/information/incNum"""
+        if not self.app_user_token:
+            raise ApiError("缺少 app_user_token, 无法上报浏览量")
+        body = {"words": words, "information_id": str(article_id),
+                "matrix_id": matrix_id, "member_id": self.member_id}
+        headers = {
+            "token": self.app_user_token,
+            "guid": str(uuid.uuid4()),
+            "user-agent": WEBVIEW_UA,
+            "content-type": "application/json; charset=utf-8",
+            "x-requested-with": X_REQUESTED_WITH,
+        }
+        r = self.http.post(CYY_BASE + "/fcinformation/information/incNum", body,
+                           headers=headers, timeout=self.timeout)
+        try:
+            j = r.json()
+        except Exception:
+            raise HttpError("incNum 响应异常: HTTP %d" % r.status)
+        if j.get("code") != 200:
+            raise ApiError("incNum 失败: %s" % j.get("msg"))
+        return j.get("data")
 
-    对已通过实际日志与 App 核对的活动 10609053，且同时返回 all_remain/day_remain 时，
-    日计数 0 表示未签、1 表示已签。此规则不应用于其他活动或单独的配额字段。
-    """
-    if not api_ok(response) or _biz_uncertain(response):
-        return None
-    data = _biz_data(response)
-    states = set()
-    for name in ("is_signin", "is_signed", "has_signin", "signed"):
-        if name not in data:
-            continue
-        value = str(data[name]).strip().lower()
-        if value in ("1", "true"):
-            states.add(True)
-        elif value in ("0", "false"):
-            states.add(False)
-        else:
+    def information_info_front(self, article_id):
+        """拉取文章详情(与真实文章页一致): GET informationInfoFront"""
+        if not self.app_user_token:
             return None
-    if states:
-        return states.pop() if len(states) == 1 else None
-    # 实际日志与 App 已核对：本期 user_times 的日计数在签到后由 0 变为 1。
-    # 仅匹配已验证的活动与响应结构，其他活动的同名配额字段不套用此含义。
-    if str(CYY_SIGN_ACTIVITY_ID) == "10609053" and "all_remain" in data and "day_remain" in data:
-        daily_count = _biz_int(data["day_remain"])
-        if daily_count in (0, 1):
-            return daily_count == 1
-    return None
-
-
-def _signin_ack(response):
-    """解析签到提交接口的明确完成回执，返回证明来源。
-
-    仅接受明确签到标记或完整的肯定签到消息；1007 和已签到子串不单独证明成功。
-    无效或矛盾的状态字段不能被肯定消息覆盖，通用受理和奖励字段也不单独证明完成。
-    """
-    if not isinstance(response, dict) or _biz_uncertain(response):
-        return None
-    state = _signin_state(response)
-    if state is True:
-        return "submit_signed_flag"
-    if state is False:
-        return None
-    if any(name in _biz_data(response) for name in ("is_signin", "is_signed", "has_signin", "signed")):
-        # 出现无效或矛盾的状态字段时，不用肯定消息覆盖这些疑点。
-        return None
-    message = api_message(response).strip(" \t\r\n!！。.")
-    if re.fullmatch(
-        r"(?:您)?(?:(?:今日|今天)(?:已(?:经)?签到|签到已完成)|已(?:经)?签到)"
-        r"(?:[，,；;]\s*(?:请勿重复签到|明天再来))?", message,
-    ):
-        return "already_signed_message"
-    if api_ok(response) and re.fullmatch(
-        r"(?:今日|今天)?签到成功"
-        r"(?:[，,；;]\s*(?:金币\s*\+\s*\d+|获得\s*\d+\s*金币))?", message,
-    ):
-        return "submit_success_message"
-    return None
-
-
-def _signin_legacy_success(previous):
-    """识别旧版仅以零配额推断成功的缓存记录。
-
-    严格限制旧证据字段，不把带真实写入标记或新证明的记录当作可重试记录。
-    """
-    if not previous or previous.get("status") != "SUCCESS":
-        return False
-    data = previous.get("data")
-    return (isinstance(data, dict) and data.get("confirmed") is True
-            and _biz_int(data.get("day_remain")) == 0
-            and set(data) <= {"confirmed", "day_remain", "recovered"})
-
-
-def _confirm_signin(ctx):
-    """在有限次数内查询明确签到标记或本期已验证的日计数，返回结果及最后一次响应。
-
-    日计数为零不会被判为已签，其他活动的配额字段也不自动确认完成。
-    """
-    last = None
-    for attempt in range(max(1, min(int(CYY_CONFIRM_ATTEMPTS), 10))):
-        if attempt:
-            sleep(CYY_CONFIRM_GAP)
-        last = _biz_call(signin_times, ctx.account, ctx.headers)
-        if _signin_state(last) is True:
-            return True, last
-    return False, last
-
-
-# ── 签到与当日状态确认 ────────────────────────────────────
-
-def do_signin(ctx):
-    """执行一次签到或复核当天已有记录，并保留真实写入证据。
-
-    合法查询仅提供配额时允许提交；旧版零配额误判缓存不再阻止签到。
-    真实待确认写入先复核，缺少完成证据时不重发；结果附活动和脱敏服务器原因。
-    """
-    if CYY_NO_SIGNIN:
-        return StepResult("SKIPPED", "已配置跳过签到")
-    activity, key = str(CYY_SIGN_ACTIVITY_ID), str(ctx.business_date)
-    previous = ctx.store.get(ctx, "signin", key, activity=activity)
-    evidence = dict(previous.get("data") or {}) if previous else {}
-    evidence["activity_id"] = activity
-    before = _biz_call(signin_times, ctx.account, ctx.headers)
-    evidence["before_query"] = _signin_snapshot(before)
-    state = _signin_state(before)
-    if state is True:
-        proof = ("query_signed_flag" if any(name in _biz_data(before) for name in
-                 ("is_signin", "is_signed", "has_signin", "signed")) else "query_daily_count")
-        evidence.update({"confirmed": True, "proof": proof, "after_signed": True,
-                         "day_remain": _biz_data(before).get("day_remain")})
-        evidence.pop("query_error", None)
-        evidence.pop("after_query", None)
-        if previous and previous.get("status") == "UNKNOWN":
-            evidence["recovered"] = True
-        _biz_put(ctx, "signin", key, "SUCCESS", evidence, activity)
-        return StepResult("SUCCESS", "服务端查询确认今日已签到，未重复提交", evidence)
-    legacy_success = _signin_legacy_success(previous)
-    if previous and previous.get("status") in ("UNKNOWN", "SUCCESS") and not legacy_success:
-        confirmed, checked = _confirm_signin(ctx)
-        evidence["after_query"] = _signin_snapshot(checked)
-        if confirmed:
-            proof = ("query_signed_flag" if any(name in _biz_data(checked) for name in
-                     ("is_signin", "is_signed", "has_signin", "signed")) else "query_daily_count")
-            evidence.update({"confirmed": True, "recovered": True,
-                             "proof": proof, "after_signed": True,
-                             "day_remain": _biz_data(checked).get("day_remain")})
-            evidence.pop("query_error", None)
-            _biz_put(ctx, "signin", key, "SUCCESS", evidence, activity)
-            return StepResult("SUCCESS", "已复核签到状态，未重复提交", evidence)
-        evidence.update({"confirmed": False, "query_error": api_message(checked)})
-        _biz_put(ctx, "signin", key, "UNKNOWN", evidence, activity)
-        return StepResult("UNKNOWN", f"此前签到结果尚未确认，未重复提交（活动 {activity}）", evidence)
-    if (not api_ok(before) or _biz_uncertain(before)
-            or not isinstance(before.get("data"), dict)):
-        evidence.update({"confirmed": False, "query_error": api_message(before)})
-        return StepResult("UNKNOWN", f"签到查询失败，未提交（活动 {activity}）：{api_message(before)}",
-                          evidence)
-    # 仅兼容旧版配额误判记录；真实的待确认写请求仍禁止自动重发。
-    pending = {"activity_id": activity, "before_remain": _biz_data(before).get("day_remain"),
-               "before_query": evidence["before_query"]}
-    if legacy_success:
-        pending["legacy_quota_success_ignored"] = True
-    response, evidence = _biz_write(
-        ctx, "signin", key, activity, pending, "signin_sub",
-        signin, ctx.account, ctx.headers,
-    )
-    acknowledgment = _signin_ack(response)
-    evidence.update({"server_code": str(response.get("code")),
-                     "server_message": api_message(response),
-                     "response_accepted": api_ok(response) and not _biz_uncertain(response),
-                     "submit_response": _signin_snapshot(response)})
-    # 确认查询可能被中断，先保存已收到的业务回执，便于下次只读复核。
-    _biz_put(ctx, "signin", key, "UNKNOWN", evidence, activity)
-    confirmed, checked = _confirm_signin(ctx)
-    evidence["after_query"] = _signin_snapshot(checked)
-    checked_state = _signin_state(checked)
-    query_conflict = (checked_state is False or (api_ok(checked) and not _biz_uncertain(checked)
-                      and checked_state is not True
-                      and any(name in _biz_data(checked) for name in
-                              ("is_signin", "is_signed", "has_signin", "signed"))))
-    if confirmed or (acknowledgment and not query_conflict):
-        reported_gold, reward_source = _biz_reward(_biz_data(response))
-        proof = ("query_signed_flag" if any(name in _biz_data(checked) for name in
-                 ("is_signin", "is_signed", "has_signin", "signed")) else "query_daily_count")
-        evidence.update({"confirmed": True,
-                         "proof": proof if confirmed else acknowledgment, "after_signed": checked_state,
-                         "day_remain": _biz_data(checked).get("day_remain"),
-                         "reported_gold": reported_gold, "reward_source": reward_source})
-        evidence.pop("query_error", None)
-        _biz_put(ctx, "signin", key, "SUCCESS", evidence, activity)
-        message = "服务端查询确认今日已签到" if confirmed else "签到接口明确确认已签到"
-        return StepResult("SUCCESS", message, evidence)
-    status = "UNKNOWN" if api_ok(response) or _biz_uncertain(response) or acknowledgment else "FAILED"
-    evidence["confirmed"] = False
-    evidence["after_signed"] = checked_state
-    _biz_put(ctx, "signin", key, status, evidence, activity)
-    if status == "UNKNOWN":
-        message = f"签到已提交但未确认完成，未自动重发（活动 {activity}）：{api_message(response)}"
-    else:
-        message = f"签到失败（活动 {activity}，code={response.get('code')}）：{api_message(response)}"
-    return StepResult(status, message, evidence)
-
-
-# ── 阅读任务与逐项完成复核 ────────────────────────────────────
-
-def _task_completed(task):
-    """根据服务器返回的 user_done 字段判断任务完成状态。"""
-    return _biz_true(task.get("user_done"))
-
-
-def _confirm_task(ctx, module_id, option_id, task_id):
-    """按指定任务 ID 查询完成状态，避免只凭活动总数判断成功。"""
-    last_task, last_response = None, None
-    for attempt in range(max(1, min(int(CYY_CONFIRM_ATTEMPTS), 10))):
-        if attempt:
-            sleep(CYY_CONFIRM_GAP)
-        last_response = get_task_list(ctx.account, ctx.headers, module_id, option_id)
-        if not api_ok(last_response):
-            continue
-        for task in _biz_list(last_response) or []:
-            if str(task.get("id")) == str(task_id):
-                last_task = task
-                if _task_completed(task):
-                    return True, last_task, last_response
-                break
-    return False, last_task, last_response
-
-
-def _task_result(ctx, task, module_id, option_id):
-    """推进或恢复单个阅读任务，并保存各阶段证据。
-
-    创建记录、足迹上报、等待、阅读上报、验证和完成提交分别处理。
-    未知写入先复核，只有服务器确认该任务完成才返回成功。
-    """
-    task_id, activity = str(task["id"]), str(option_id)
-    previous = ctx.store.get(ctx, "task", task_id, activity=activity)
-    evidence = dict(previous.get("data") or {}) if previous else {}
-    evidence.update({"task_id": task_id, "option_id": activity})
-    if _task_completed(task):
-        evidence["confirmed"] = True
-        _biz_put(ctx, "task", task_id, "SUCCESS", evidence, activity)
-        return StepResult("SUCCESS", "任务已由服务器确认完成", evidence)
-    if previous and previous.get("status") in ("UNKNOWN", "SUCCESS"):
-        confirmed, checked_task, _ = _confirm_task(ctx, module_id, option_id, task_id)
-        if confirmed:
-            evidence.update({"confirmed": True, "recovered": True})
-            _biz_put(ctx, "task", task_id, "SUCCESS", evidence, activity)
-            return StepResult("SUCCESS", "已复核任务完成，未重复提交", evidence)
-        # 只读查询明确返回任务记录时，才能恢复此前未确认的创建操作。
-        recovered_record = (checked_task or {}).get("task_record_id")
-        if evidence.get("phase") == "task_create" and recovered_record:
-            evidence["record_id"] = str(recovered_record)
-            _biz_put(ctx, "task", task_id, "CREATED", evidence, activity)
-        else:
-            return StepResult("UNKNOWN", "此前写入结果未确认，已复核并停止重复提交", evidence)
-    rule = task.get("rule") or {}
-    try:
-        rule = rule if isinstance(rule, dict) else json.loads(rule)
-    except Exception:
-        return StepResult("FAILED", "任务规则不是有效 JSON", evidence)
-    if not isinstance(rule, dict):
-        return StepResult("FAILED", "任务规则结构异常", evidence)
-    info = parse_rule(rule)
-    if not info.get("article_id"):
-        return StepResult("BLOCKED", "未找到可验证的文章 ID，未提交阅读任务", evidence)
-    record_id = evidence.get("record_id")
-    if not record_id:
-        created, evidence = _biz_write(
-            ctx, "task", task_id, activity, evidence, "task_create",
-            task_create, ctx.account, ctx.headers, task_id,
-        )
-        record_id = _biz_data(created).get("task_record_id") if api_ok(created) else None
-        if not record_id:
-            # 接口返回成功但没有任务记录时，仍属待确认，不能统计为完成。
-            status = "UNKNOWN" if api_ok(created) or _biz_uncertain(created) else "FAILED"
-            _biz_put(ctx, "task", task_id, status, evidence, activity)
-            return StepResult(status, "任务创建未取得有效记录，未计为完成", evidence)
-        evidence["record_id"] = str(record_id)
-        _biz_put(ctx, "task", task_id, "CREATED", evidence, activity)
-    if not evidence.get("footprint_reported"):
-        footprint, evidence = _biz_write(
-            ctx, "task", task_id, activity, evidence, "footprint",
-            add_foot_print, ctx.account, ctx.app_token, ctx.member_id,
-            info["article_id"], info.get("title") or task.get("title") or "",
-            info.get("news_url") or "",
-        )
-        if not api_ok(footprint, app=True):
-            status = "UNKNOWN" if _biz_uncertain(footprint) else "FAILED"
-            _biz_put(ctx, "task", task_id, status, evidence, activity)
-            return StepResult(status, "阅读足迹未确认：" + api_message(footprint), evidence)
-        evidence["footprint_reported"] = True
-        _biz_put(ctx, "task", task_id, "FOOTPRINTED", evidence, activity)
-    if not evidence.get("read_reported"):
-        seconds = get_read_seconds()
-        rule_seconds = _biz_int(rule.get("time_limit"))
-        if rule_seconds is not None:
-            seconds = max(seconds, rule_seconds)
+        qs = urllib.parse.urlencode({"information_id": article_id,
+                                     "member_id": self.member_id,
+                                     "area_code": 0, "plate_id": 0})
+        headers = {
+            "token": self.app_user_token,
+            "guid": str(uuid.uuid4()),
+            "user-agent": WEBVIEW_UA,
+            "content-type": "application/json; charset=utf-8",
+            "x-requested-with": X_REQUESTED_WITH,
+        }
         try:
-            reading = simulate_read(rule, ctx.app_token, ctx.member_id, seconds)
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            return StepResult("BLOCKED", "阅读等待中断：" + type(exc).__name__, evidence)
-        elapsed = _biz_elapsed(reading)
-        if (elapsed is None or not _biz_true(reading.get("page_requested"))
-                or elapsed + 0.05 < seconds):
-            _biz_put(ctx, "task", task_id, "READ_INTERRUPTED", evidence, activity)
-            return StepResult("BLOCKED", "文章请求或等待未完成，未上报完成", evidence)
-        evidence["read_elapsed"] = round(elapsed, 2)
-        reported, evidence = _biz_write(
-            ctx, "task", task_id, activity, evidence, "reading_report",
-            complete_reading, ctx.account, ctx.app_token, ctx.member_id, info["article_id"],
-        )
-        if not api_ok(reported, app=True):
-            status = "UNKNOWN" if _biz_uncertain(reported) else "FAILED"
-            _biz_put(ctx, "task", task_id, status, evidence, activity)
-            return StepResult(status, "阅读完成上报未确认：" + api_message(reported), evidence)
-        evidence["read_reported"] = True
-        _biz_put(ctx, "task", task_id, "READ_REPORTED", evidence, activity)
-    try:
-        refresh_identity(ctx)
-        verification = get_verification(ctx, "task", task_id)
-        if not verification:
-            raise VerificationBlocked("未取得任务验证凭证")
-    except InterruptedError:
-        raise
-    except VerificationBlocked as exc:
-        _biz_put(ctx, "task", task_id, "READ_REPORTED", evidence, activity)
-        return StepResult("BLOCKED", _biz_block_message(exc), evidence)
-    except Exception as exc:
-        _biz_put(ctx, "task", task_id, "READ_REPORTED", evidence, activity)
-        return StepResult("FAILED", "任务身份刷新失败：" + type(exc).__name__, evidence)
-    response, evidence = _biz_write(
-        ctx, "task", task_id, activity, evidence, "task_done",
-        task_done, ctx.account, ctx.headers, str(record_id), verification,
-    )
-    confirmed, _, checked = _confirm_task(ctx, module_id, option_id, task_id)
-    if confirmed:
-        option = _biz_data(response).get("option") or {}
-        reward = str(option.get("goods_title") or "") if isinstance(option, dict) else ""
-        reported_gold, reward_source = _biz_reward(_biz_data(response), option)
-        evidence.update({"confirmed": True, "reported_reward": reward,
-                         "reported_gold": reported_gold, "reward_source": reward_source})
-        _biz_put(ctx, "task", task_id, "SUCCESS", evidence, activity)
-        return StepResult("SUCCESS", "任务完成已逐项复核", evidence)
-    status = "UNKNOWN" if api_ok(response) or _biz_uncertain(response) else "FAILED"
-    evidence["response_accepted"] = api_ok(response)
-    _biz_put(ctx, "task", task_id, status, evidence, activity)
-    message = "任务已提交但服务端尚未确认，不自动重发" if status == "UNKNOWN" else api_message(response)
-    if checked and not api_ok(checked):
-        evidence["confirmation_error"] = api_message(checked)
-    return StepResult(status, message, evidence)
+            r = self.http.get(CYY_BASE + "/fcinformation/information/informationInfoFront?" + qs,
+                              headers=headers, timeout=self.timeout)
+            j = r.json()
+            return (j.get("data") if j.get("code") == 200 else None)
+        except Exception:
+            return None
 
-
-def do_tasks(ctx):
-    """遍历有效任务选项，按配置上限处理并汇总逐项结果。
-
-    支持阅读开关、分页去重和指定 option_id；分页不完整会反映在结果中。
-    """
-    if CYY_NO_TASKS or not CYY_DO_TASKS:
-        return StepResult("SKIPPED", "已配置跳过阅读任务")
-    response = _biz_call(get_optionp_list, ctx.account, ctx.headers)
-    if not api_ok(response):
-        return StepResult("FAILED", "获取任务活动失败：" + api_message(response))
-    options = _biz_list(response)
-    if options is None or any(not isinstance(option, dict) for option in options):
-        return StepResult("FAILED", "任务活动列表结构异常")
-    wanted = str(globals().get("CYY_OPTION_ID") or "")
-    if wanted:
-        options = [option for option in options if str(option.get("id")) == wanted]
-        if not options:
-            return StepResult("FAILED", "配置的 option_id 不在服务器活动列表中，未猜测替代活动")
-    if not options:
-        return StepResult("SKIPPED", "服务器当前未提供阅读任务活动")
-    items, visited, visited_options, attempted, confirmed = [], set(), set(), 0, 0
-    limit = max(0, int(CYY_MAX_TASKS))
-    limit_reached = False
-    for option in options:
-        option_id = option.get("id")
-        if option_id is None or isinstance(option_id, bool) or not str(option_id).strip():
-            items.append(StepResult("FAILED", "活动缺少 option_id"))
-            continue
-        if str(option_id) in visited_options:
-            continue
-        visited_options.add(str(option_id))
-        module_id = option.get("m_id") or CYY_MODULE_ID
-        if module_id is None or isinstance(module_id, bool) or not str(module_id).strip():
-            items.append(StepResult("FAILED", "活动缺少有效 module_id"))
-            continue
-        listed = get_task_list(ctx.account, ctx.headers, module_id, option_id)
-        if not api_ok(listed):
-            items.append(StepResult("FAILED", "任务列表查询失败：" + api_message(listed)))
-            continue
-        for task in _biz_list(listed) or []:
-            identity = (str(option_id), str(task.get("id")))
-            if identity in visited:
-                continue
-            visited.add(identity)
-            completed = _task_completed(task)
-            if not completed and limit and attempted >= limit:
-                limit_reached = True
-                continue
-            if not completed:
-                attempted += 1
-            try:
-                result = _task_result(ctx, task, module_id, option_id)
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                # 本地步骤异常时保留已持久化的 UNKNOWN，避免恢复后重复提交。
-                saved = ctx.store.get(ctx, "task", str(task.get("id")), activity=str(option_id))
-                status = "UNKNOWN" if saved and saved.get("status") == "UNKNOWN" else "FAILED"
-                result = StepResult(status, "任务处理异常：" + type(exc).__name__,
-                                    {"task_id": str(task.get("id")), "option_id": str(option_id)})
-            items.append(result)
-            if result.status == "SUCCESS":
-                confirmed += 1
-        if not listed.get("_pagination_complete", False):
-            items.append(StepResult("PARTIAL", listed.get("msg") or "任务分页不完整"))
-    if limit_reached:
-        items.append(StepResult("SKIPPED", "其余未完成任务达到本次数量限制，已跳过"))
-    if not items:
-        return StepResult("SKIPPED", "服务器当前任务列表为空")
-    result = aggregate_steps(items, "阅读任务")
-    result.data.update({"attempted": attempted, "confirmed": confirmed,
-                        "limit_reached": limit_reached,
-                        "items": [{"status": item.status, "message": item.message,
-                                   "task_id": item.data.get("task_id"),
-                                   "option_id": item.data.get("option_id")} for item in items]})
-    return result
-
-
-# ── 抽奖次数与提交结果复核 ────────────────────────────────────
-
-def _lottery_remaining(ctx):
-    """查询抽奖剩余次数，无法确认数值时返回 None。"""
-    response = _biz_call(lottery_times, ctx.account, ctx.headers)
-    if not api_ok(response):
-        return None, response
-    data = _biz_data(response)
-    value = data.get("show_remain")
-    if value is None:
-        value = data.get("day_remain")
-    return _biz_int(value), response
-
-
-def _confirm_lottery(ctx, before):
-    """在有限次数内等待剩余次数变化，返回最新次数及查询响应。"""
-    last_remaining, last_response = None, None
-    for attempt in range(max(1, min(int(CYY_CONFIRM_ATTEMPTS), 10))):
-        if attempt:
-            sleep(CYY_CONFIRM_GAP)
-        last_remaining, last_response = _lottery_remaining(ctx)
-        if last_remaining is not None and last_remaining != before:
-            return last_remaining, last_response
-    return last_remaining, last_response
-
-
-def _sync_lottery_rewards(evidence):
-    """重算抽奖记录中的已知奖励和未知奖励次数，保留缺失证据。"""
-    known_total, unknown_draws = 0, 0
-    for draw in evidence.get("draws") or []:
-        amount = _biz_int(draw.get("reported_gold")) if isinstance(draw, dict) else None
-        if amount is None:
-            unknown_draws += 1
-        else:
-            known_total += amount
-    unknown_draws += max(0, evidence.get("confirmed_draws", 0) - len(evidence.get("draws") or []))
-    evidence["known_reported_gold"] = known_total
-    evidence["unknown_reward_draws"] = unknown_draws
-    evidence["reported_gold"] = None if unknown_draws else known_total
-
-
-def do_lottery(ctx):
-    """按当前账号的剩余次数执行抽奖，并逐次复核扣次。
-
-    未知提交先检查原基线；无法确认时停止重发。
-    提交次数按账号和业务日期累计，奖品缺失时仍保留未知状态。
-    """
-    if CYY_NO_LOTTERY:
-        return StepResult("SKIPPED", "已配置跳过抽奖")
-    activity, key = str(CYY_LOTTERY_ID), str(ctx.business_date)
-    previous = ctx.store.get(ctx, "lottery", key, activity=activity)
-    evidence = dict(previous.get("data") or {}) if previous else {}
-    evidence.setdefault("confirmed_draws", 0)
-    evidence.setdefault("attempts", 0)
-    evidence.setdefault("draws", [])
-    _sync_lottery_rewards(evidence)
-    remaining, query = _lottery_remaining(ctx)
-    if remaining is None:
-        return StepResult("UNKNOWN", "抽奖剩余次数未知，未提交抽奖",
-                          {**evidence, "query_error": api_message(query)})
-    if previous and previous.get("status") == "UNKNOWN":
-        pending_before = _biz_int(evidence.get("pending_before"))
-        if pending_before is None:
-            return StepResult("UNKNOWN", "此前抽奖缺少可复核基线，未重复提交", evidence)
-        after, _ = _confirm_lottery(ctx, pending_before)
-        if after is None or after != pending_before - 1:
-            return StepResult("UNKNOWN", "此前抽奖扣次尚未明确确认，未重复提交", evidence)
-        evidence["confirmed_draws"] += 1
-        evidence["draws"].append({"sequence": evidence.get("pending_sequence"),
-                                  "before": pending_before, "after": after,
-                                  "prize": "次数已扣减，奖品未知", "reported_gold": None,
-                                  "recovered": True})
-        _sync_lottery_rewards(evidence)
-        evidence.pop("pending_before", None)
-        evidence.pop("pending_sequence", None)
-        evidence["remaining"] = after
-        _biz_put(ctx, "lottery", key, "READY", evidence, activity)
-        remaining = after
-    if remaining == 0:
-        message = "无可用抽奖次数"
-        if evidence["confirmed_draws"]:
-            message = f"已确认抽奖 {evidence['confirmed_draws']} 次，剩余 0 次"
-        return StepResult("SUCCESS" if evidence["confirmed_draws"] else "SKIPPED", message, evidence)
-    max_attempts = max(1, min(int(globals().get("CYY_MAX_LOTTERY_ATTEMPTS", 100)), 1000))
-    initial_remaining = remaining
-    run_draws = 0
-    while run_draws < initial_remaining and evidence["attempts"] < max_attempts:
-        if run_draws or evidence["attempts"]:
-            sleep(CYY_LOTTERY_GAP)
-        before, query = _lottery_remaining(ctx)
-        if before is None:
-            return StepResult("UNKNOWN", "抽奖前次数查询失败，已停止提交", evidence)
-        if before == 0:
-            evidence["remaining"] = 0
-            _biz_put(ctx, "lottery", key, "SUCCESS", evidence, activity)
-            return StepResult("SUCCESS", f"已确认抽奖 {evidence['confirmed_draws']} 次，剩余 0 次", evidence)
-        if before != remaining:
-            return StepResult("UNKNOWN", "抽奖次数发生外部变化，已停止以避免误判", evidence)
+    def edit_point(self, article_id, read_time=0, activity=1):
+        """阅读加积分(真正发金币的接口): POST /fcpublic/memberpoint/editPoint
+        签名: Authorization = md5(时间戳ms + "sobey@2021" + member_id), 另带 Time 头
+        返回: {"point":5, "datas":[{"point":5,"extend":"fcinformation_article_readscore"}]}
+        """
+        if not self.app_user_token:
+            raise ApiError("缺少 app_user_token, 无法上报积分")
+        ts = str(int(time.time() * 1000))
+        sign = md5(ts + "sobey@2021" + str(self.member_id))
+        body = {
+            "from_component": "fcinformation",
+            "article_id": str(article_id),
+            "type": 1,
+            "read_time": int(read_time),
+        }
+        if activity:
+            body["activity"] = activity
+        headers = {
+            "token": self.app_user_token,
+            "Authorization": sign,
+            "Time": ts,
+            "user-agent": WEBVIEW_UA,
+            "content-type": "application/json; charset=utf-8",
+            "x-requested-with": X_REQUESTED_WITH,
+        }
+        r = self.http.post(CYY_BASE + "/fcpublic/memberpoint/editPoint", body,
+                           headers=headers, timeout=self.timeout)
         try:
-            verification = get_verification(ctx, "lottery", str(evidence["attempts"] + 1))
-        except InterruptedError:
-            raise
-        except VerificationBlocked as exc:
-            return StepResult("PARTIAL" if run_draws else "BLOCKED", _biz_block_message(exc), evidence)
-        except Exception as exc:
-            return StepResult("PARTIAL" if run_draws else "FAILED",
-                              "抽奖验证状态异常：" + type(exc).__name__, evidence)
-        evidence.update({"pending_before": before,
-                         "pending_sequence": evidence["attempts"] + 1,
-                         "attempts": evidence["attempts"] + 1})
-        response, evidence = _biz_write(
-            ctx, "lottery", key, activity, evidence, "lottery_sub",
-            lottery_sub, ctx.account, ctx.headers, verification or "",
-        )
-        after, checked = _confirm_lottery(ctx, before)
-        if after != before - 1:
-            status = "UNKNOWN"
-            if after == before and not api_ok(response) and not _biz_uncertain(response):
-                status = "FAILED"
-            evidence["remaining"] = after
-            evidence["response_accepted"] = api_ok(response)
-            _biz_put(ctx, "lottery", key, status, evidence, activity)
-            message = "抽奖扣次未确认，已停止且不自动重发" if status == "UNKNOWN" else "抽奖被拒绝且扣次未变化，已停止"
-            return StepResult("PARTIAL" if run_draws and status == "FAILED" else status, message, evidence)
-        prize_data = _biz_data(response) if api_ok(response) else {}
-        prize = str(prize_data.get("goods_title") or prize_data.get("title") or "次数已扣减，奖品未知")
-        reported_gold, reward_source = _biz_reward(prize_data)
-        evidence["confirmed_draws"] += 1
-        evidence["draws"].append({"sequence": evidence["pending_sequence"],
-                                  "before": before, "after": after, "prize": prize,
-                                  "reported_gold": reported_gold, "reward_source": reward_source})
-        _sync_lottery_rewards(evidence)
-        evidence.pop("pending_before", None)
-        evidence.pop("pending_sequence", None)
-        evidence["remaining"] = after
-        _biz_put(ctx, "lottery", key, "READY", evidence, activity)
-        remaining, run_draws = after, run_draws + 1
-    status = "SUCCESS" if remaining == 0 else "PARTIAL"
-    _biz_put(ctx, "lottery", key, status, evidence, activity)
-    suffix = "" if remaining == 0 else "；达到本日提交上限或本轮基线，已停止"
-    return StepResult(status, f"已确认抽奖 {evidence['confirmed_draws']} 次，剩余 {remaining} 次{suffix}", evidence)
+            j = r.json()
+        except Exception:
+            raise HttpError("editPoint 响应异常: HTTP %d" % r.status)
+        if j.get("code") == 500 and "已增加过积分" in (j.get("msg") or ""):
+            return {"point": 0, "repeat": True}    # 已领过, 视为成功
+        if j.get("code") != 200:
+            raise ApiError("editPoint 失败: %s" % (j.get("msg") or j.get("code")))
+        return j.get("data")
 
+    def complete_reading(self, article_id):
+        """上报阅读完成(60秒倒计时结束信号): POST /fcpublic/yundian/complateReading"""
+        if not self.app_user_token:
+            raise ApiError("缺少 app_user_token, 无法上报阅读完成")
+        body = {"content_id": article_id, "member_id": self.member_id}
+        headers = {
+            "token": self.app_user_token,
+            "guid": str(uuid.uuid4()),
+            "User-Agent": "4.7.0 TMProject",
+        }
+        r = self.http.post(CYY_BASE + "/fcpublic/yundian/complateReading",
+                           body, headers=headers)
+        try:
+            j = r.json()
+        except Exception:
+            raise HttpError("上报阅读完成响应异常: HTTP %d" % r.status)
+        if j.get("code") != 200:
+            raise ApiError("上报阅读完成失败: %s" % (j.get("msg") or j))
+        return j.get("data")
 
-# ── 兑现档位与申请状态 ────────────────────────────────────
+    # ---------------- 阅读模拟 ----------------
 
-def get_withdraw_packages(ctx):
-    """查询兑现档位，区分接口失败与有效的空列表。
+    def parse_rule(self, rule):
+        """解析任务规则, 提取文章信息"""
+        try:
+            rule = rule if isinstance(rule, dict) else json.loads(rule or "{}")
+        except Exception:
+            return {}
+        import re
+        news_url = (rule.get("news_id") or "").strip()
+        m = re.search(r"ArticleDetail(\d+)", news_url)
+        article_id = int(m.group(1)) if m else 0
+        title = (rule.get("content_info") or {}).get("title") or ""
+        return {"news_url": news_url, "article_id": article_id,
+                "title": title, "action": rule.get("action") or ""}
 
-    对 HTTP 成功且缺少业务码的静态列表响应进行兼容规范化。
-    """
-    response = _biz_call(api_get, ctx.account, WITHDRAW_PACKAGE_URL, ctx.headers)
-    http_status = _biz_int(response.get("_http_status"))
-    if ("code" not in response and not _biz_uncertain(response)
-            and http_status is not None and 200 <= http_status < 300
-            and isinstance(response.get("data"), list)):
-        response = {**response, "code": 0}
-    if api_ok(response) and _biz_list(response) is None:
-        return {"code": -1, "msg": "兑现档位响应结构异常"}
-    return response
+    def build_article_url(self, news_id, second=60):
+        """构造与真实App一致的文章页URL:
+        .../mobile/?t=ArticleDetail<id>#/ArticleDetail/<id>/<member_id>?activity=1&second=60&fc_token=<token>
+        文章页JS读到 activity 参数后启动倒计时(second), 归零才上报 completeReading"""
+        import re
+        news_id = (news_id or "").strip()
+        if not news_id.startswith("http"):
+            return ""
+        base = news_id.split("#")[0]
+        m = re.search(r"ArticleDetail(\d+)", news_id)
+        art_id = m.group(1) if m else ""
+        frag = "#/ArticleDetail/%s/%s?activity=1&second=%d" % (art_id, self.member_id, second)
+        if self.app_user_token:
+            frag += "&fc_token=%s" % self.app_user_token
+        return base + frag
 
-
-def _pkg_price(package):
-    """解析有限的正数档位金额，使用 Decimal 保留精确数值。"""
-    try:
-        value = Decimal(str(package.get("price")))
-        if value.is_finite() and value > 0:
-            return value
-    except Exception:
-        pass
-    return Decimal("0")
-
-
-def do_withdraw(ctx, gold):
-    """计算可负担档位，并按开关预览或提交兑现申请。
-
-    余额未知时停止计算；当天已提交或待确认的申请不自动重复提交。
-    接口受理仅表示申请已提交，实际到账仍需单独核实。
-    """
-    activity, key = str(CYY_WITHDRAW_ID), str(ctx.business_date)
-    previous = ctx.store.get(ctx, "withdraw", key, activity=activity)
-    if previous:
-        evidence = dict(previous.get("data") or {})
-        if previous.get("status") in ("SUBMITTED", "SUCCESS"):
-            return StepResult("SUCCESS", "本日兑现申请已受理，到账尚未核实；未重复提交", evidence)
-        if previous.get("status") == "UNKNOWN":
-            return StepResult("UNKNOWN", "本日兑现提交结果未知；缺少可靠订单查询，未重复提交", evidence)
-        if evidence.get("attempted"):
-            return StepResult("FAILED", "本日兑现申请已提交并被拒绝，未再次提交", evidence)
-    if gold is None or _biz_int(gold) is None:
-        return StepResult("BLOCKED", "金币余额未知，未计算或提交兑现")
-    response = get_withdraw_packages(ctx)
-    if not api_ok(response):
-        return StepResult("FAILED", "兑现档位查询失败：" + api_message(response))
-    packages = _biz_list(response) or []
-    valid = [package for package in packages if isinstance(package, dict)
-             and package.get("id") is not None and _pkg_price(package) > 0]
-    if not valid:
-        return StepResult("SKIPPED", "服务器未提供有效兑现档位")
-    try:
-        rate = Decimal(str(CYY_WITHDRAW_RATE))
-        if not rate.is_finite() or rate <= 0:
-            raise ValueError("invalid rate")
-    except Exception:
-        return StepResult("BLOCKED", "兑换比例无效，未提交兑现")
-    valid.sort(key=_pkg_price, reverse=True)
-    affordable = [(package, int((_pkg_price(package) * rate).to_integral_value(rounding=ROUND_CEILING)))
-                  for package in valid]
-    affordable = [(package, needed) for package, needed in affordable if gold >= needed]
-    if not affordable:
-        minimum = int((min(_pkg_price(package) for package in valid) * rate).to_integral_value(rounding=ROUND_CEILING))
-        return StepResult("SKIPPED", f"金币不足：当前 {gold}，最低档需要 {minimum}",
-                          {"gold": gold, "minimum_gold": minimum})
-    target, needed = affordable[0]
-    price = _pkg_price(target)
-    title = str(target.get("title") or f"{price}元")
-    evidence = {"package_id": str(target["id"]), "price": str(price),
-                "needed_gold": needed, "gold_before": gold,
-                "arrival_confirmed": False}
-    if not CYY_WITHDRAW:
-        return StepResult("SKIPPED", f"可兑 {title}（{needed} 金币）；预览模式未提交", evidence)
-    try:
-        refresh_identity(ctx)
-        verification = get_verification(ctx, "withdraw", str(target["id"]))
-        if not verification:
-            raise VerificationBlocked("未取得兑现验证凭证")
-    except InterruptedError:
-        raise
-    except VerificationBlocked as exc:
-        return StepResult("BLOCKED", _biz_block_message(exc), evidence)
-    except Exception as exc:
-        return StepResult("FAILED", "兑现身份或验证异常：" + type(exc).__name__, evidence)
-    evidence["attempted"] = True
-    payload = {"activity_id": activity, "package_id": target["id"],
-               "price": str(price), "afs_tokenid": verification}
-    response, evidence = _biz_write(
-        ctx, "withdraw", key, activity, evidence, "withdrawal_sub",
-        api_post, ctx.account, WITHDRAW_SUB_URL, ctx.headers, payload,
-    )
-    if api_ok(response):
-        data = _biz_data(response)
-        order_id = data.get("order_id") or data.get("withdrawal_id") or data.get("id")
-        if order_id is not None:
-            evidence["order_id"] = str(order_id)
-        evidence["application_accepted"] = True
-        _biz_put(ctx, "withdraw", key, "SUBMITTED", evidence, activity)
-        return StepResult("SUCCESS", f"兑现申请已受理：{title}；到账尚未核实", evidence)
-    status = "UNKNOWN" if _biz_uncertain(response) else "FAILED"
-    _biz_put(ctx, "withdraw", key, status, evidence, activity)
-    message = "兑现提交结果未知；本日不会重复提交" if status == "UNKNOWN" else "兑现申请被拒绝：" + api_message(response)
-    return StepResult(status, message, evidence)
-
-
-# ============================================================================
-# 14 · 代理服务与节点占用管理
-# ============================================================================
-
-_JL_TOKEN_LOCK = threading.RLock()                                              # 保护代理服务登录与凭证缓存。
-JL_CACHE = {}                                                                   # 按代理服务账号隔离的登录缓存。
-JL_HOST = os.getenv('JL_HOST', 'https://api.jiaolongip.com').rstrip('/')        # 代理服务 API 地址。
-# 代理服务请求的公共请求头。
-JL_HEAD = {'User-Agent': 'Mozilla/5.0', 'Content-Type': 'application/json',
-           'Origin': 'https://jiaolongip.com', 'Referer': 'https://jiaolongip.com/user/sk5/serviceInstance'}
-
-
-def _service_request(method, url, **kwargs):
-    """使用独立 Session 调用代理服务接口，并检查 HTTP 状态。"""
-    with requests.Session() as session:
-        session.trust_env = CYY_TRUST_ENV
-        response = session.request(method, url, timeout=REQUEST_TIMEOUT, **kwargs)
-        response.raise_for_status()
-        return response.json()
-
-
-def jl_login(user, password):
-    """登录蛟龙服务，按服务账号隔离并缓存 token。"""
-    register_secret(password)
-    key = hashlib.sha256((user + '\0' + password).encode()).hexdigest()
-    with _JL_TOKEN_LOCK:
-        if key in JL_CACHE:
-            return JL_CACHE[key]
-        result = _service_request('POST', JL_HOST + '/api/user/login', headers=JL_HEAD,
-                                  json={'username': user, 'password': password})
-        token = (safe_data(result).get('userInfo') or {}).get('token')
-        if not token:
-            raise RuntimeError('代理服务登录失败')
-        register_secret(token)
-        JL_CACHE[key] = token
-        return token
-
-
-def jl_nodes(token):
-    """查询蛟龙服务账号下可用的节点列表。"""
-    result = _service_request('GET', JL_HOST + '/api/serviceInstance/index',
-                             headers={**JL_HEAD, 'ba-user-token': token}, params={
-                                 'page': 1, 'limit': 50, 'sort': 'weigh', 'order': 'asc',
-                                 'search': json.dumps({'third_party_id': '', 'end_time_range': [],
-                                                      'product_class': 0, 'product_type': 1,
-                                                      'group_id': '', 'line': ''})})
-    data = result.get('data')
-    nodes = data.get('list') if isinstance(data, dict) else data
-    return nodes if isinstance(nodes, list) else []
-
-
-def jl_change_ip(token, user_no):
-    """请求代理节点切换出口，返回节点地址及服务端结果。"""
-    result = _service_request('POST', JL_HOST + '/api/serviceInstance/batchChangeIp',
-                             headers={**JL_HEAD, 'ba-user-token': token}, json={'ids': [user_no]})
-    if str(result.get('code')) != '1':
-        return None, None, '节点切换失败'
-    items = result.get('data') or []
-    data = safe_data(items[0]) if items and isinstance(items[0], dict) else {}
-    return data.get('ddns'), data.get('adslip'), ''
-
-
-def _mask_proxy(value):
-    """仅展示代理协议、主机和端口，隐藏认证信息。"""
-    value = str(value or '').strip()
-    normalized = value if '://' in value else 'http://' + value
-    try:
-        parsed = urlsplit(normalized)
-        port = f':{parsed.port}' if parsed.port else ''
-        return f'{parsed.scheme}://***@{parsed.hostname or "未知主机"}{port}'
-    except ValueError:
-        return '代理地址已隐藏'
-
-
-def _proxy_alive(proxies, timeout=8):
-    """通过诊断接口检查代理基本连通性。
-
-    检测通过不代表草原云业务接口或当前活动一定可用。
-    """
-    with requests.Session() as session:
-        session.trust_env = CYY_TRUST_ENV
-        for url in ('https://api.ip.sb/ip', 'http://ip-api.com/json'):
+    def simulate_read(self, rule, read_seconds=0, deadline_ts=None):
+        """访问任务文章并停留到 deadline(或 read_seconds 秒), 返回实际停留秒数
+        deadline_ts: 由调用方给出的"最早可完成任务"时间戳(用于满足 rule.time_limit)"""
+        import re
+        if not rule:
+            return 0
+        try:
+            rule = rule if isinstance(rule, dict) else json.loads(rule)
+        except Exception:
+            return 0
+        news_id = (rule.get("news_id") or "").strip()
+        action = rule.get("action") or ""
+        m = re.search(r"second=(\d+)", news_id)
+        url_second = int(m.group(1)) if m else 60
+        need = read_seconds or url_second
+        if news_id.startswith("http"):
             try:
-                response = session.get(url, proxies=proxies, timeout=(min(timeout, 5), timeout))
-                if response.status_code != 200:
-                    continue
-                if 'ip-api.com' in url:
-                    data = response.json()
-                    if data.get('status') == 'success' and data.get('query'):
-                        return True
+                full_url = self.build_article_url(news_id, url_second)
+                self.http.get(full_url, headers={
+                    "User-Agent": WEBVIEW_UA,
+                    "Accept-Language": "zh-Hans-CN;q=1",
+                    "X-Requested-With": X_REQUESTED_WITH,
+                }, timeout=15)
+                print("  [*] 已打开文章页: %s" % full_url[:110])
+            except Exception as e:
+                print("  [warn] 文章页访问失败: %s" % e)
+        print("  [*] 阅读文章 %d 秒 (action=%s)..." % (need, action))
+        t0 = time.time()
+        step = 10
+        left = need
+        while left > 0:
+            time.sleep(min(step, left))
+            left -= step
+            print("  [*] 已阅读 %d 秒, 剩余约 %d 秒" % (int(time.time() - t0), max(left, 0)))
+        # 若调用方指定了最早完成时间(活动 time_limit), 继续等到该时刻
+        if deadline_ts:
+            while time.time() < deadline_ts:
+                gap = deadline_ts - time.time()
+                time.sleep(min(5, gap))
+            print("  [*] 已满足活动最短阅读时长要求(累计 %d 秒)" % int(time.time() - t0))
+        return int(time.time() - t0)
+
+    # ---------------- 滑块验证码(暂未自动识别) ----------------
+
+    def get_captcha(self):
+        """获取滑块验证码图片与token"""
+        url = API_BASE + "/api/basemodule/_captcha_get?" + urllib.parse.urlencode({
+            "once": guid32(),
+            "referer": H5_DOMAIN + "/module-study/pass-detail/pass-detail",
+            "timestamp": int(time.time()),
+            "type": 1,
+            "signature": "",   # 此处 signature 由其他SDK生成, 可抓包替换
+        })
+        r = self.http.get(url, headers=self.api_headers())
+        return self._check(r)
+
+    def solve_captcha_auto(self, rounds=3):
+        """自动滑块验证码求解: 返回 afs_tokenid
+        逆向自前端 yundian-slide-captcha 组件:
+          _captcha_get -> 拼图缺口识别 -> _captcha_check -> intelverifcode_check
+        单张图判位不准很常见（背景图缺口和拼图块颜色接近），所以换图重试 rounds 轮。
+        """
+        last = None
+        for i in range(1, max(1, rounds) + 1):
+            try:
+                return self._solve_captcha_once()
+            except ApiError as e:
+                last = e
+                print("    [warn] 滑块第 %d/%d 轮失败: %s" % (i, rounds, e))
+                time.sleep(1)
+        raise ApiError("滑块 %d 轮全部失败: %s" % (rounds, last))
+
+    def _solve_captcha_once(self):
+        """单张验证码图的完整求解流程（失败则抛 ApiError，由上层换图重试）"""
+        if not HAS_PIL:
+            raise ApiError("需要 pillow/numpy 才能自动求解滑块(安装: pip install pillow numpy)")
+
+        def _aes_cbc_encrypt(plaintext):
+            """AES-CBC-256(兼容前端 CryptoJS)"""
+            if HAS_CRYPTO:
+                cipher = AES.new(CAPTCHA_AES_KEY, AES.MODE_CBC, CAPTCHA_AES_IV)
+                return cipher.encrypt(pad(plaintext, 16))
+            # 纯python兜底
+            return _pure_aes_cbc_encrypt(plaintext)
+
+        def _aes_encrypt_b64(obj, url_quote=False):
+            text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            b = base64.b64encode(_aes_cbc_encrypt(text)).decode()
+            return urllib.parse.quote(b) if url_quote else b
+
+        def _http_get(url, headers=None, timeout=30):
+            # 必须走 self.http（带代理），否则滑块图片会从服务器真实 IP 下载，
+            # 同一账号出现两套出口 IP，反而更容易被判异常
+            r = self.http.get(url, headers=headers, timeout=timeout)
+            return r.body_bytes
+
+        def _http_post_json(url, data, headers=None, timeout=30):
+            h = {"Content-Type": "application/json",
+                 "Origin": H5_DOMAIN, "Referer": H5_DOMAIN + "/",
+                 "Accept": "*/*"}
+            if headers:
+                h.update(headers)
+            # post_raw 直接发已序列化字符串, 避免 self.http.post 再 json.dumps 一次
+            r = self.http.post_raw(url, json.dumps(data, ensure_ascii=False),
+                                   headers=h, timeout=timeout)
+            return json.loads(r.text())
+
+        def _random_string(n):
+            alphabet = "twxyz2345678"
+            return "".join(random.choice(alphabet) for _ in range(n))
+
+        def _find_gap(bg_img, block_img):
+            """返回缺口左上角 x (自然像素坐标): NCC模板匹配 + 亮度低谷"""
+            bg = np.asarray(bg_img.convert("RGB"), dtype=np.float64)
+            rgba = np.asarray(block_img.convert("RGBA"), dtype=np.float64)
+            alpha = rgba[:, :, 3:4] / 255.0
+            piece = rgba[:, :, :3]
+            bw = rgba.shape[1]
+            h, W = bg.shape[0], bg.shape[1]
+            scores = []
+            for x in range(0, W - bw + 1):
+                win = bg[:, x:x + bw]
+                m = alpha
+                num = (m * piece * win).sum()
+                d1 = (m * piece * piece).sum()
+                d2 = (m * win * win).sum()
+                scores.append(num / math.sqrt(d1 * d2) if d1 > 0 and d2 > 0 else 0.0)
+            x_max = int(np.argmax(scores))
+            colmean = bg.mean(axis=(0, 2))
+            from numpy.lib.stride_tricks import sliding_window_view
+            sw = sliding_window_view(colmean, min(bw, 20)).mean(axis=1)
+            x_bright = int(np.argmin(sw))
+            return x_max, x_bright, scores
+
+        def _build_track(target_x, width):
+            """生成类人手拖拽轨迹: 每100ms采样, 长度<=100"""
+            track = []
+            x = 0.0
+            accel = random.uniform(1.4, 1.8)
+            decel_start = target_x * 0.72
+            while x < target_x - 0.5 and len(track) < 99:
+                if x < decel_start:
+                    v = accel + random.uniform(-0.2, 0.2)
+                    x += v * 1.0
                 else:
-                    import ipaddress
-                    ipaddress.ip_address(response.text.strip())
-                    return True
-            except (requests.RequestException, ValueError, TypeError):
+                    x += max(0.2, accel * (target_x - x) / (target_x - decel_start + 1)) + random.uniform(-0.15, 0.15)
+                track.append({"x": round(x, 1), "y": 0, "time": 100})
+            if track:
+                track[-1]["x"] = target_x
+            else:
+                track.append({"x": target_x, "y": 0, "time": 100})
+            return track
+
+        referer = H5_DOMAIN + "/module-study/pass-detail/pass-detail"
+        now = int(time.time())
+        params = {"once": _random_string(10), "referer": referer,
+                  "timestamp": now, "type": "1"}
+        sig = _aes_encrypt_b64(params, url_quote=True)
+        url = API_BASE + "/api/basemodule/_captcha_get?" + urllib.parse.urlencode({
+            "once": params["once"], "referer": referer,
+            "timestamp": now, "type": "1", "signature": sig})
+
+        headers = self.api_headers()
+        # 滑块接口与原版求解器完全一致: 仅保留 Access-* 头
+        captcha_headers = {
+            "Access-Token": headers["Access-Token"],
+            "Access-User-Id": headers["Access-User-Id"],
+            "Access-T-Id": headers["Access-T-Id"],
+            "Access-T-Id-In": headers["Access-T-Id-In"],
+            "Access-Api-Unique-Token": "1",
+            "Access-Wxclient-Type": "wx_app",
+            "Access-Api-Signature": headers["Access-Api-Signature"],
+            "Access-Api-Dt": headers["Access-Api-Dt"],
+        }
+        headers = captcha_headers
+        raw = _http_get(url, headers=headers)
+        j = json.loads(raw.decode("utf-8"))
+        if j.get("code") != "0":
+            raise ApiError("获取验证码失败: %s" % j)
+        data = j["data"]
+        token = data["token"]
+        bg_url = data["background"]
+        blk_url = data["block"]
+
+        bg = Image.open(BytesIO(_http_get(bg_url)))
+        blk = Image.open(BytesIO(_http_get(blk_url)))
+
+        x_max, x_bright, scores = _find_gap(bg, blk)
+        bg_w = bg.width
+        width = bg_w
+        bw = blk.width
+
+        # 候选位置：NCC 前几个峰 + 亮度低谷 + NCC 最低点（峰之间至少隔半个拼图宽）
+        peaks = []
+        for idx in np.argsort(scores)[::-1]:
+            idx = int(idx)
+            if idx + bw > bg_w:          # 拼图放不下的位置直接排除
                 continue
-    return False
-
-
-def jl_acquire(index=0, verbose=True):
-    """按账号分配服务账号与节点，取得节点占用后再检查连通性。
-
-    成功节点的占用保持到账号执行结束，避免其他工作账号切换正在使用的出口。
-    """
-    if os.getenv('JL_ROTATE', '1').strip().lower() in ('0', 'false', 'no', 'off'):
-        value = os.getenv('JL_PROXY', '').strip()
-        return (value, '静态代理 ' + _mask_proxy(value)) if value else (None, None)
-    accounts = _jl_accounts()
-    if not accounts:
-        return None, None
-    ctx = current_context()
-    start = max(index - 1, 0) % len(accounts)
-    for user, password in accounts[start:] + accounts[:start]:
-        try:
-            token = jl_login(user, password)
-            nodes = [node for node in jl_nodes(token) if node.get('user') and node.get('pass')]
-        except (requests.RequestException, RuntimeError, ValueError, TypeError):
-            continue
-        if not nodes:
-            continue
-        node_start = max(index - 1, 0) % len(nodes)
-        for node in nodes[node_start:] + nodes[:node_start]:
-            lease = None
-            try:
-                node_id = str(node['user'])
-                lock_key = hashlib.sha256((user + ':' + node_id).encode()).hexdigest()
-                lease = RunLock(CYY_STATE_DIR / 'node_locks' / (lock_key + '.lock'))
-                lease.__enter__()
-                host, _, _ = jl_change_ip(token, node_id)
-                if not host:
-                    continue
-                register_secret(node['pass'])
-                proxy = f'{node_id}:{node["pass"]}@{host}:{node.get("port") or _env_int("JL_PORT", 9347, 1, 65535)}'
-                if not _proxy_alive(_norm_proxy(proxy), timeout=6):
-                    continue
-                if ctx is not None:
-                    ctx.proxy_lease = lease
-                    lease = None
-                return proxy, '蛟龙代理 ' + _mask_proxy(proxy)
-            except (RuntimeError, requests.RequestException, ValueError, TypeError):
+            if all(abs(idx - p) > max(8, bw // 2) for p in peaks):
+                peaks.append(idx)
+            if len(peaks) >= 4:
+                break
+        candidates, seen = [], set()
+        for name, x in ([("ncc_peak%d" % (i + 1), p) for i, p in enumerate(peaks)]
+                        + [("bright_min", x_bright), ("ncc_min", int(np.argmin(scores)))]):
+            if x in seen:
                 continue
-            finally:
-                if lease is not None:
-                    lease.__exit__(None, None, None)
-    return None, None
-
-
-def acquire_proxy(index=0, verbose=True):
-    """按蛟龙、静态代理、允许的直连回退选择当前账号的网络配置。"""
-    value, description = jl_acquire(index, verbose)
-    if value:
-        _set_px(_norm_proxy(value))
-        return description
-    lines = [line.strip() for line in os.getenv('CYY_PROXY', '').splitlines() if line.strip()]
-    if lines:
-        value = lines[max(index - 1, 0) % len(lines)]
-        _set_px(_norm_proxy(value))
-        return '静态代理 ' + _mask_proxy(value)
-    if (_jl_accounts() or os.getenv('JL_PROXY')) and not CYY_ALLOW_DIRECT_FALLBACK:
-        raise RuntimeError('配置的代理不可用，直连回退未开启')
-    _set_px(None)
-    return '系统网络配置' if CYY_TRUST_ENV else '直连'
-
-
-# ============================================================================
-# 15 · 账号执行、结果汇总与推送
-# ============================================================================
-
-def _load_verification_tokens():
-    """读取按账号和用途组织的人工验证凭证 JSON，并登记敏感值。"""
-    raw = os.getenv('CYY_VERIFICATION_TOKENS', '').strip()
-    if not raw:
-        return {}
-    try:
-        result = json.loads(raw)
-        if not isinstance(result, dict) or any(not isinstance(values, dict) for values in result.values()):
-            raise ValueError()
-        for values in result.values():
-            if any(not isinstance(value, str) for value in values.values()):
-                raise ValueError()
-            for value in values.values():
-                register_secret(value)
-        return result
-    except (ValueError, TypeError):
-        raise ValueError('CYY_VERIFICATION_TOKENS 必须是按账号、用途映射的 JSON 对象') from None
-
-
-def _result_dict(ctx):
-    """将当前账号的步骤结果汇总为兼容旧报告字段的字典。
-
-    认证通过不单独计作业务成功，金币未知时保留未知展示。
-    """
-    business_results = [value for key, value in ctx.results.items() if key != 'auth']
-    summary = aggregate_steps(business_results or list(ctx.results.values()), '账号执行')
-    gold = ctx.results.get('gold')
-    result = {'account': mask(ctx.account), 'status': summary.status,
-              'success': summary.status == 'SUCCESS', 'steps': {
-                  key: value.as_dict() for key, value in ctx.results.items()}, 'error': ''}
-    mapping = {'signMsg': 'signin', 'tasksMsg': 'tasks', 'lotteryMsg': 'lottery',
-               'withdrawMsg': 'withdraw'}
-    for key, step in mapping.items():
-        result[key] = ctx.results[step].message if step in ctx.results else '-'
-    result['goldMsg'] = str(gold.data.get('gold')) if gold and gold.status == 'SUCCESS' else '未知'
-    return result
-
-
-def run_account(index, total, account_str):
-    """在账号占用锁和独立上下文中执行一轮业务。
-
-    依次初始化身份、签到、阅读、抽奖、查询金币和兑现，并记录各步骤状态与耗时。
-    进度和最终结果分别输出；结束时汇总当前账号，并释放 Session 与代理节点占用。
-    """
-    started = time.monotonic()
-    account, sep, password = account_str.partition('#')
-    account = account.strip()
-    register_secret(account)
-    register_secret(password)
-    if not sep or not account or not password:
-        log_event('account', '账号格式应为手机号#密码', 'FAILED', index=index, total=total)
-        return {'account': mask(account), 'status': 'FAILED', 'success': False, 'steps': {},
-                'error': '账号格式应为手机号#密码', 'elapsed_seconds': round(time.monotonic() - started, 2)}
-    ctx = AccountContext(account, password, index)
-    ctx.total = total
-    result = None
-    lock_key = hashlib.sha256(account.encode()).hexdigest()
-    log_event('account', '开始处理', 'RUNNING', ctx=ctx)
-    try:
-        with RunLock(CYY_STATE_DIR / 'account_locks' / (lock_key + '.lock')), bind_context(ctx):
-            ctx.verification_tokens = _load_verification_tokens().get(account, {})
-            log_event('proxy', acquire_proxy(index), ctx=ctx)
-            delay = random.randint(CYY_START_DELAY_MIN, CYY_START_DELAY_MAX)
-            if delay:
-                log_event('account', f'启动等待 {delay} 秒', 'WAITING', ctx=ctx)
-            sleep(delay)
-            step_started = time.monotonic()
-            log_event('auth', '正在登录并初始化活动身份', 'RUNNING', ctx=ctx)
-            token, login_data = login_by_password(account, password)
-            if not token:
-                ctx.results['auth'] = StepResult('FAILED', '登录失败：' + api_message(login_data))
-                log_step_result(ctx, 'auth', ctx.results['auth'], time.monotonic() - step_started)
-                result = _result_dict(ctx)
-                return result
-            ctx.app_token, ctx.member_id = token, extract_member_id(login_data)
-            if not ctx.member_id:
-                raise RuntimeError('登录响应缺少有效 member_id')
-            ctx.device_token = fetch_device_dt(account)
-            refresh_identity(ctx)
-            ctx.results['auth'] = StepResult('SUCCESS', '身份初始化成功')
-            log_step_result(ctx, 'auth', ctx.results['auth'], time.monotonic() - step_started)
-            steps = [('signin', lambda: do_signin(ctx)), ('tasks', lambda: do_tasks(ctx)),
-                     ('lottery', lambda: do_lottery(ctx))]
-            for name, action in steps:
-                step_started = time.monotonic()
-                log_event(name, '开始处理', 'RUNNING', ctx=ctx)
-                try:
-                    ctx.results[name] = action()
-                except VerificationBlocked as exc:
-                    ctx.results[name] = StepResult('BLOCKED', str(exc))
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    ctx.results[name] = StepResult('UNKNOWN', f'{name}异常：{type(exc).__name__}')
-                log_step_result(ctx, name, ctx.results[name], time.monotonic() - step_started)
-            step_started = time.monotonic()
-            log_event('gold', '正在查询余额', 'RUNNING', ctx=ctx)
-            gold = get_gold(account, ctx.headers)
-            ctx.results['gold'] = StepResult('SUCCESS' if gold is not None else 'UNKNOWN',
-                                             f'金币：{gold}' if gold is not None else '金币查询失败，余额未知',
-                                             {'gold': gold})
-            log_step_result(ctx, 'gold', ctx.results['gold'], time.monotonic() - step_started)
-            step_started = time.monotonic()
-            log_event('withdraw', '开始检查兑现记录和可兑档位', 'RUNNING', ctx=ctx)
+            seen.add(x)
+            candidates.append((name, x))
+        for name, x in candidates:
+            if x < 0 or x + bw > bg_w:
+                continue
+            print("    [*] 尝试 %s: x=%d" % (name, x))
+            track = _build_track(x, width)
+            payload = {"x": x, "width": width, "track": track}
+            enc = _aes_encrypt_b64(payload)
+            check_body = {"token": token, "data": enc,
+                          "referer": referer, "type": "1"}
             try:
-                ctx.results['withdraw'] = do_withdraw(ctx, gold)
-            except VerificationBlocked as exc:
-                ctx.results['withdraw'] = StepResult('BLOCKED', str(exc))
-            except Exception as exc:
-                ctx.results['withdraw'] = StepResult('UNKNOWN', f'兑现结果待确认：{type(exc).__name__}')
-            log_step_result(ctx, 'withdraw', ctx.results['withdraw'], time.monotonic() - step_started)
-            result = _result_dict(ctx)
-            return result
-    except (RuntimeError, ValueError, InterruptedError, OSError) as exc:
-        ctx.results['execution'] = StepResult('BLOCKED' if isinstance(exc, RuntimeError) else 'FAILED',
-                                             f'{type(exc).__name__}：{redact(str(exc))[:180]}')
-        log_step_result(ctx, 'execution', ctx.results['execution'])
-        result = _result_dict(ctx)
-        result['error'] = ctx.results['execution'].message
-        return result
-    finally:
-        elapsed = time.monotonic() - started
-        if result is not None:
-            result['elapsed_seconds'] = round(elapsed, 2)
-            business_results = [value for key, value in ctx.results.items() if key != 'auth']
-            counts = aggregate_steps(business_results or list(ctx.results.values())).data['counts']
-            log_event('account', '处理结束；' + _log_counts(counts), result['status'], ctx=ctx, elapsed=elapsed)
-        else:
-            log_event('account', '执行未正常结束，结果待确认', 'UNKNOWN', ctx=ctx, elapsed=elapsed)
-        try:
-            if ctx.proxy_lease is not None:
-                ctx.proxy_lease.__exit__(None, None, None)
-        finally:
-            ctx.session.close()
+                r = _http_post_json(API_BASE + "/api/basemodule/_captcha_check",
+                                    check_body, headers=headers)
+            except Exception as e:
+                print("    [warn] check异常: %s" % e)
+                continue
+            if r.get("code") == "0" and r.get("data", {}).get("result"):
+                validate = r["data"]["token"]
+                print("    [OK] 滑块验证通过, validate=%s..." % validate[:24])
+                iv = _http_post_json(API_BASE + "/api/aosbasemodule/intelverifcode_check",
+                                     {"validate": validate, "verif_type": 3,
+                                      "afs_uuid": "", "source": "yundian"},
+                                     headers=headers)
+                if iv.get("code") == "0":
+                    tokenid = iv["data"]["tokenid"]
+                    print("    [OK] 智能验证通过, afs_tokenid=%s" % tokenid)
+                    return tokenid
+                else:
+                    print("    [warn] intelverifcode_check: %s" % iv)
+            else:
+                print("    [x] %s" % (r.get("msg") or r))
+        raise ApiError("全部候选位置验证失败")
 
 
-def build_notify(results):
-    """生成按账号、中文步骤和状态组织的脱敏 Markdown 报告。
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
 
-    报告展示余额、账号耗时、步骤结果与白名单诊断，不输出完整服务端响应。
+def parse_args():
+    ap = argparse.ArgumentParser(description="草原云 每日阅读任务 自动完成")
+    ap.add_argument("--token", default=os.environ.get("CAOYUAN_TOKEN", ""),
+                    help="access_token (从 token.txt / 环境变量 CAOYUAN_TOKEN 读取)")
+    ap.add_argument("--account", default="", help="手机号账号(配合 --password 直接账密登录)")
+    ap.add_argument("--password", default=os.environ.get("CAOYUAN_PASSWORD", ""),
+                    help="登录密码(配合 --account)")
+    ap.add_argument("--code", default="", help="短信验证码(send=只发码, 否则验证码登录)")
+    ap.add_argument("--app-user-token", default="", help="原生App登录令牌 app_user_token(打卡用)")
+    ap.add_argument("--phone", default="", help="手机号(配合 --app-user-token)")
+    ap.add_argument("--user-id", type=int, default=0, help="登录用户ID")
+    ap.add_argument("--member-id", type=int, default=0, help="草原云会员ID(打卡用, 默认取 ori_user_id)")
+    ap.add_argument("--user-name", default="", help="登录用户名")
+    ap.add_argument("--activity", default=os.environ.get("CAOYUAN_ACTIVITY", ACTIVITY_ID),
+                    help="活动ID(第七期=11106679)")
+    ap.add_argument("--read-seconds", type=int, default=DEFAULT_READ_SECONDS,
+                    help="单篇阅读时长(秒), 默认65; 低于活动time_limit会自动上调")
+    ap.add_argument("--signin-activity", type=int, default=0,
+                    help="每日签到活动ID, 默认0=自动探测(第七期=10609043)")
+    ap.add_argument("--only-signin", action="store_true",
+                    help="只做每日签到, 跳过阅读任务")
+    ap.add_argument("--max-tasks", type=int, default=0, help="最多完成任务数(0=全部未完成)")
+    ap.add_argument("--device-token", default="", help="设备token(抓包值, 可复用)")
+    ap.add_argument("--api-dt", default="", help="Access-Api-Dt(抓包值, 可复用)")
+    ap.add_argument("--afs-token", default="", help="智能验证tokenid(手动验证后传入)")
+    ap.add_argument("--task-id", type=int, default=0, help="只做指定任务ID(调试用)")
+    ap.add_argument("--only-undone", action="store_true", default=True,
+                    help="只做未完成任务(默认)")
+    ap.add_argument("--no-signin", action="store_true", default=False,
+                    help="跳过每日签到")
+    ap.add_argument("--proxy", default=os.environ.get("CAOYUAN_PROXY", ""),
+                    help="代理 ip:port (默认每次运行自动获取)")
+    ap.add_argument("--no-proxy", action="store_true", default=False,
+                    help="不使用代理")
+    return ap.parse_args()
+
+
+def read_token_file():
+    """读取 token.txt, 支持多账号格式:
+    每行: access_token # 手机号 # 密码   (token和备注用 # 分隔, 可只写token)
+    返回: 第一个有效账号的 dict 列表
     """
-    labels = {key: LOG_STATUS_LABELS[key] for key in (
-        'SUCCESS', 'PARTIAL', 'FAILED', 'BLOCKED', 'UNKNOWN', 'SKIPPED')}
-    counts = {key: sum(result.get('status') == key for result in results) for key in labels}
-    lines = ['## 草原云执行结果', '', f'执行时间：{now_text()}',
-             ' / '.join(f'{labels[key]} {counts[key]}' for key in labels), '']
-    for index, result in enumerate(results, 1):
-        lines += [f'### 账号 {index}：{result.get("account", "***")}',
-                  f'状态：{labels.get(result.get("status"), "待确认")}',
-                  f'金币余额：{result.get("goldMsg", "未知")}',
-                  f'账号耗时：{_log_duration(result.get("elapsed_seconds")) or "未知"}',
-                  '', '| 项目 | 状态 | 结果 |',
-                  '|---|---|---|']
-        for name, step in result.get('steps', {}).items():
-            messages = [step.get('message', '')] + _log_details(name, step)
-            message = _log_clean('；'.join(messages)).replace('|', '／').replace('\n', ' ')
-            label = LOG_STEP_LABELS.get(name, name)
-            lines.append(f'| {label} | {labels.get(step.get("status"), "待确认")} | {message} |')
-        if result.get('error'):
-            lines += ['', redact(result['error'])]
-        lines.append('')
-    return _log_clean('\n'.join(lines))
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
+    accounts = []
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [x.strip() for x in line.split("#")]
+                acc = {"token": parts[0].strip()}
+                if len(parts) > 1:
+                    acc["phone"] = parts[1]
+                if len(parts) > 2:
+                    acc["password"] = parts[2]
+                accounts.append(acc)
+    return accounts
 
 
-def log_run_summary(results, elapsed):
-    """输出本轮账号统计及各账号的脱敏摘要。
-
-    控制台展示中文状态、金币余额和耗时；详细步骤表格留在推送报告中。
+def read_account_file():
+    """从 账号.txt 读取账号列表:
+    每行: 手机号 或 手机号#密码 或 token#手机号#密码
     """
-    counts = {key: sum(result.get('status') == key for result in results) for key in (
-        'SUCCESS', 'PARTIAL', 'FAILED', 'BLOCKED', 'UNKNOWN', 'SKIPPED')}
-    log_event('summary', f'本轮结束，账号 {len(results)}；' + _log_counts(counts), elapsed=elapsed)
-    for index, result in enumerate(results, 1):
-        account = _log_clean(result.get('account', '***')).replace('\n', ' ')
-        message = f'{account}；金币余额 {result.get("goldMsg", "未知")}'
-        if result.get('error'):
-            message += '；' + result['error']
-        log_event('summary', message, result.get('status', 'UNKNOWN'),
-                  index=index, total=len(results), elapsed=result.get('elapsed_seconds'))
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "账号.txt")
+    accounts = []
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [x.strip() for x in line.split("#")]
+                acc = {"token": "", "phone": parts[0], "password": ""}
+                if len(parts) > 1:
+                    # 若第一个字段像 token(长串非手机号), 则按 token#手机号#密码 解析
+                    if len(parts[0]) > 20 and not (len(parts[0]) == 11 and parts[0].isdigit()):
+                        acc["token"] = parts[0]
+                        acc["phone"] = parts[1] if len(parts) > 1 else ""
+                        if len(parts) > 2:
+                            acc["password"] = parts[2]
+                    else:
+                        acc["password"] = parts[1]
+                if acc["phone"]:
+                    accounts.append(acc)
+    return accounts
 
 
-def send_pushplus(title, content):
-    """提交执行报告，并检查 HTTP 状态及推送服务业务响应。
+def save_token_line(access_token, phone="", password=""):
+    """把账号追加保存到 token.txt (带备注 #手机号#密码)"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
+    lines = []
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if l.strip()]
+    # 同手机号去重更新
+    new_line = access_token
+    if phone:
+        new_line += " # %s" % phone
+        if password:
+            new_line += " # %s" % password
+    kept = [l for l in lines if phone not in l] if phone else [l for l in lines
+                                                               if access_token not in l]
+    kept.append(new_line)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept) + "\n")
 
-    服务受理不等于终端已收到通知，未取得确定响应时保留待确认结果。
-    """
-    if not PUSH_PLUS_TOKEN:
-        return StepResult('SKIPPED', '未配置 PushPlus')
-    register_secret(PUSH_PLUS_TOKEN)
-    try:
-        with requests.Session() as session:
-            session.trust_env = CYY_TRUST_ENV
-            response = session.post('https://www.pushplus.plus/send',
-                                    json={'token': PUSH_PLUS_TOKEN, 'title': title,
-                                          'content': redact(content), 'template': 'markdown'},
-                                    timeout=REQUEST_TIMEOUT)
-            if response.status_code != 200:
-                return StepResult('FAILED', f'推送 HTTP {response.status_code}')
-            result = response.json()
-            if not isinstance(result, dict):
-                return StepResult('FAILED', '推送服务响应结构异常')
-            if str(result.get('code')) != '200':
-                return StepResult('FAILED', '推送服务拒绝：' + api_message(result))
-            return StepResult('SUCCESS', '推送服务已受理')
-    except (requests.RequestException, ValueError, TypeError):
-        return StepResult('UNKNOWN', '推送未取得确定响应')
-
-
-# ============================================================================
-# 16 · 启动检查与多账号调度
-# ============================================================================
 
 def main():
-    """校验配置与依赖，调度账号执行并输出本轮日志摘要及推送结果。
+    args = parse_args()
 
-    启动信息、进度、异常和最终结果使用统一中文日志；每次运行执行一轮。
-    返回码：0 表示全部成功或跳过，1 表示存在未完成状态，2 表示启动配置或依赖错误。
-    """
-    started = time.monotonic()
-    for account_str in CYY:
-        account, _, password = account_str.partition('#')
-        register_secret(account)
-        register_secret(password)
-    if CONFIG_ERRORS:
-        for error in CONFIG_ERRORS:
-            log_event('config', '配置错误：' + error, 'FAILED')
-        return 2
-    try:
-        business_timezone()
-        _load_verification_tokens()
-    except ValueError as exc:
-        log_event('config', str(exc), 'FAILED')
-        return 2
-    if not CYY:
-        log_event('config', '未找到账号：accounts.json 缺失且未设置 CYY 环境变量', 'SKIPPED')
-        return 0
-    if not HAS_CRYPTO:
-        log_event('config', '缺少登录依赖，请安装 requirements.txt 中的 pycryptodome', 'FAILED')
-        return 2
-    seen = set()
-    for account_str in CYY:
-        account, sep, password = account_str.partition('#')
-        if not sep or not re.fullmatch(r'\+?\d{6,20}', account) or not password:
-            log_event('config', '账号格式错误，请检查手机号#密码', 'FAILED')
-            return 2
-        if account in seen:
-            log_event('config', '同一个账号重复配置，请保留一份', 'FAILED')
-            return 2
-        seen.add(account)
-    log_event('startup', f'草原云 | {now_text()} | 账号 {len(CYY)} | 并发 {min(CYY_WORKERS, len(CYY))}')
-    log_event('startup', '账号来源：' + CYY_ACCOUNTS_SOURCE)
-    log_event('startup', f'签到活动 {CYY_SIGN_ACTIVITY_ID} | 阅读活动 {CYY_ACTIVITY_ID} | 提现{"提交" if CYY_WITHDRAW else "预览"}模式')
-    results = [None] * len(CYY)
-    with ThreadPoolExecutor(max_workers=min(CYY_WORKERS, len(CYY))) as executor:
-        futures = {executor.submit(run_account, index, len(CYY), value): index
-                   for index, value in enumerate(CYY, 1)}
+    # 账号列表: 优先 --account/--password; 否则从 账号.txt 读取; 最后回退 token.txt
+    accounts = []
+    if args.account and args.password:
+        accounts.append({"phone": args.account, "password": args.password, "token": ""})
+    elif args.account:
+        # 指定手机号, 从 账号.txt / token.txt 找对应行的密码/token
+        for acc in read_account_file() + read_token_file():
+            if acc.get("phone") == args.account:
+                accounts.append(acc)
+        if not accounts:
+            accounts.append({"phone": args.account, "password": args.password, "token": ""})
+    else:
+        accounts = read_account_file()
+        if not accounts:
+            accounts = read_token_file()
+
+    if not accounts:
+        print("[!] 没有可用账号: 用 --account/--password, 或在 账号.txt 填写")
+        return 1
+
+    print("[*] 共 %d 个账号" % len(accounts))
+
+    # 代理: 默认直连; 仅当显式 --proxy 或环境变量 CAOYUAN_PROXY 时使用
+    proxy = args.proxy
+    if proxy:
+        print("[*] 使用代理: %s" % proxy)
+
+    for acc in accounts:
+        print("[*] 开始账号: %s" % (acc.get("phone") or acc["token"][:20]))
         try:
-            for future in as_completed(futures):
-                index = futures[future]
-                try:
-                    results[index - 1] = future.result()
-                except Exception as exc:
-                    results[index - 1] = {'account': mask(CYY[index - 1].split('#', 1)[0]),
-                        'status': 'UNKNOWN', 'success': False, 'steps': {},
-                        'error': f'执行异常：{type(exc).__name__}'}
-                    log_event('execution', results[index - 1]['error'], 'UNKNOWN', index=index, total=len(CYY))
-        except KeyboardInterrupt:
-            _STOP_EVENT.set()
-            log_event('execution', '收到中断，正在保存已执行操作状态', 'UNKNOWN')
-            for future, index in futures.items():
-                if results[index - 1] is None:
-                    results[index - 1] = {'account': mask(CYY[index - 1].split('#', 1)[0]),
-                        'status': 'UNKNOWN', 'success': False, 'steps': {}, 'error': '运行中断，恢复时需复核'}
-    report = build_notify(results)
-    log_run_summary(results, time.monotonic() - started)
-    push = send_pushplus('草原云执行结果', report)
-    log_step_result(None, 'push', push)
-    return 0 if all(result['status'] in ('SUCCESS', 'SKIPPED') for result in results) else 1
+            rc = run_one_account(acc, args, proxy)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print("[!] 账号 %s 异常: %s" % (acc.get("phone"), e))
+        print()
+    return 0
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+def do_signin_flow(client, args):
+    """每日签到完整流程(依据 2026-10 第七期抓包还原):
+      活动详情 -> signinClick埋点 -> user_times -> ac_sub提交 -> signinTake埋点
+      -> 复查 user_times / 签到人数 / 金币总额
+    返回 dict: {"ok": bool, "gold": n, "times": n, "msg": str}
+    """
+    result = {"ok": False, "gold": 0, "times": 0, "msg": ""}
+
+    # 1. 选定签到活动(自动探测仍在期内的那一期)
+    forced = getattr(args, "signin_activity", 0)
+    detail = None
+    activity_id = None
+    if forced:
+        activity_id = str(forced)
+        try:
+            detail = client.get_signin_detail(activity_id)
+        except Exception:
+            detail = None
+    def _expired(d):
+        if not isinstance(d, dict):
+            return False
+        st, et = int(d.get("start_time") or 0), int(d.get("end_time") or 0)
+        now = int(time.time())
+        return bool((et and et < now) or (st and st > now))
+
+    # 手动指定的活动若已过期/未开始, 自动回退到仍在期内的那一期
+    if not detail or _expired(detail):
+        if detail and _expired(detail):
+            print("    [!] 指定签到活动 %s 已过期, 自动切换..." % activity_id)
+        activity_id, detail = client.pick_signin_activity()
+    if not activity_id:
+        print("    [!] 未找到进行中的签到活动, 跳过签到")
+        result["msg"] = "无可用签到活动"
+        return result
+
+    if isinstance(detail, dict):
+        title = detail.get("title") or ""
+        st = detail.get("start_time") or 0
+        et = detail.get("end_time") or 0
+        import datetime
+        fmt = lambda ts: datetime.datetime.fromtimestamp(int(ts)).strftime("%m-%d %H:%M") if ts else "-"
+        print("    [*] 签到活动: %s (id=%s, %s ~ %s)" % (title, activity_id, fmt(st), fmt(et)))
+        if _expired(detail):
+            print("    [!] 该签到活动不在活动期内, 跳过")
+            result["msg"] = "活动已结束"
+            return result
+
+    # 2. 签到浏览埋点(signinClick)
+    try:
+        client.report_event("signinClick", "click", "签到浏览",
+                            module_id=SIGNIN_MODULE_ID, content_id=int(activity_id),
+                            title=(detail or {}).get("title") or "",
+                            page_path="module-signin/home/home")
+    except Exception:
+        pass
+
+    # 3. 查询当前签到次数
+    try:
+        times = client.signin_times(activity_id)
+        if isinstance(times, dict):
+            print("    [*] 签到状态: day_remain=%s all_remain=%s" % (
+                times.get("day_remain"), times.get("all_remain")))
+    except Exception as e:
+        print("    [warn] 签到次数查询失败: %s" % e)
+
+    # 4. 提交签到(该活动 verif_code=0, 无需滑块; 失败提示需要验证时再解)
+    r = None
+    try:
+        r = client.signin(activity_id, afs_tokenid=client.afs_tokenid or "")
+    except ApiError as e:
+        msg = str(e)
+        # 1007 = 今天已经签过了（每日限 1 次），不是故障，别记成签到失败
+        if "1007" in msg or "已签到" in msg:
+            print("    [*] 今日已签到(code=1007)，无需重复提交")
+            result.update({"ok": True, "gold": 0, "times": 0, "already": True})
+            # 已签到时也取一次金币余额(user_info.gold)，战报里能显示余额
+            try:
+                u = client.get_user_info()
+                if isinstance(u, dict) and u.get("gold") is not None:
+                    result["total"] = int(u.get("gold") or 0)
+            except Exception:
+                pass
+            return result
+        if ("验证" in msg or "4001" in msg) and not getattr(args, "afs_token", ""):
+            print("    [*] 签到需滑块验证, 尝试自动破解...")
+            try:
+                tokenid = client.solve_captcha_auto()
+                if tokenid:
+                    client.afs_tokenid = tokenid
+                    r = client.signin(activity_id, afs_tokenid=tokenid)
+                else:
+                    print("    [x] 自动验证失败")
+            except Exception as e2:
+                print("    [warn] 破解失败: %s" % e2)
+        if r is None:
+            print("    [*] 签到未成功: %s" % msg)
+            result["msg"] = msg
+            return result
+
+    if not isinstance(r, dict):
+        r = {}
+    gold = r.get("gold") or 0
+    integral = r.get("integral") or 0
+    times_n = r.get("times") or 0
+    print("    [OK] 签到成功! 金币+%s 积分+%s (第 %s 次)" % (gold, integral, times_n))
+    result.update({"ok": True, "gold": gold, "times": times_n})
+
+    # 5. 签到提交埋点(signinTake, 会触发任务统计)
+    try:
+        client.report_event("signinTake", "take", "签到提交",
+                            module_id=SIGNIN_MODULE_ID, content_id=int(activity_id),
+                            page_path="module-signin/home/home",
+                            need_stat=0, need_task=1)
+    except Exception:
+        pass
+
+    # 6. 复查 + 签到人数 + 金币总额
+    try:
+        t2 = client.signin_times(activity_id)
+        if isinstance(t2, dict):
+            print("    [*] 签到后: day_remain=%s all_remain=%s" % (
+                t2.get("day_remain"), t2.get("all_remain")))
+    except Exception:
+        pass
+    try:
+        cnt = client.get_signin_count(activity_id)
+        if isinstance(cnt, dict):
+            print("    [*] 今日签到人数: %s" % cnt.get("today_take_people_num"))
+    except Exception:
+        pass
+    try:
+        u = client.get_user_info()
+        if isinstance(u, dict) and u.get("gold") is not None:
+            print("    [*] 金币余额: %s" % u.get("gold"))
+            result["total"] = int(u.get("gold") or 0)
+    except Exception:
+        pass
+
+    # 7. 提示下一次 / 阶段大奖(连续7/14/21/28天各100金币)
+    try:
+        awards = client.signin_awards(activity_id)
+        if awards and times_n:
+            nxt = int(times_n) + 1
+            if nxt in awards:
+                print("    [*] 明日连续第 %s 天, 可得金币 %s" % (nxt, awards[nxt]))
+                result["next_gold"] = awards[nxt]
+            for big in (7, 14, 21, 28):
+                if big > int(times_n) and big in awards:
+                    print("    [*] 距连续 %s 天大奖(%s金币)还差 %s 天" % (
+                        big, awards[big], big - int(times_n)))
+                    result["big_days"] = big
+                    result["big_gold"] = awards[big]
+                    result["big_left"] = big - int(times_n)
+                    break
+    except Exception:
+        pass
+
+    return result
+
+
+def run_one_account(acc, args, proxy="", stats=None):
+    """跑一个账号。stats 传入 dict 时会把统计写进去，供最后汇总推送用"""
+    if stats is None:
+        stats = {}
+    token = acc.get("token") or args.token
+    phone = acc.get("phone") or ""
+    password = acc.get("password") or ""
+    stats.update({"phone": phone, "note": acc.get("note") or "", "proxy": proxy,
+                  "nick": "", "signin": {}, "read_done": 0, "read_total": 0,
+                  "read_gold": 0, "done_before": None, "err": ""})
+
+    client = CaoyuanClient(
+        access_token=token,
+        user_id=args.user_id,
+        device_token=args.device_token,
+        access_api_dt=args.api_dt,
+        app_user_token=args.app_user_token,
+        member_id=args.member_id,
+        proxy=proxy,
+    )
+
+    # 账密登录: memberLogin -> app_user_token -> access_token
+    if phone and password:
+        print("[*] 账号密码登录: %s" % phone)
+        client.login_by_password(phone, password)
+        if client.access_token:
+            save_token_line(client.access_token, phone, password)
+        if not args.user_id:
+            args.user_id = client.user_id
+
+    # 验证码登录: 发送验证码 -> 输入验证码 -> memberLogin(state=1)
+    if phone and args.code == "send":
+        print("[*] 发送验证码到: %s" % phone)
+        client.send_sms_code(phone)
+        return 0
+    if phone and args.code:
+        print("[*] 验证码登录: %s" % phone)
+        client.login_by_code(phone, args.code)
+        if client.access_token:
+            save_token_line(client.access_token, phone, password)
+        if not args.user_id:
+            args.user_id = client.user_id
+
+    print("[*] 租户初始化...")
+    client.tenant_init()
+    t = client.tenant
+    print("    appid=%s t_id=%s appkey=%s..." % (t["appid"], t["t_id"], t["appkey"][:8]))
+
+    if args.app_user_token and not client.access_token:
+        if not args.phone or not args.user_id:
+            print("[!] 使用 --app-user-token 登录(无 token 时)需要 --phone 与 --user-id")
+            return 1
+        print("[*] 通过 app_user_token 登录...")
+        client.login_by_app_user_token(args.app_user_token, args.phone,
+                                       args.user_id, args.user_name)
+        print("    access_token=%s" % client.access_token[:24] + "...")
+        # 保存 token 供下次复用
+        with open("token.txt", "w", encoding="utf-8") as f:
+            f.write(client.access_token)
+
+    if not client.access_token:
+        print("[!] 缺少 access_token: 用 --token 传入, 或放入 token.txt, 或用 --app-user-token 登录")
+        stats["err"] = "缺少 access_token"
+        return 1
+
+    # 获取 Access-Api-Dt 设备令牌 (格式 MMDD+32hex=36位, 当天有效, 按账号缓存)
+    if not client.access_api_dt:
+        import datetime
+        today = datetime.date.today().strftime("%m%d")
+        try:
+            cache_file = client._dt_cache_file()
+            if os.path.exists(cache_file):
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    cached = f.read().strip()
+                # 缓存必须是今天的日期前缀且长度正确
+                if cached and cached.startswith(today) and len(cached) == 36:
+                    client.access_api_dt = cached
+                    print("[*] 使用缓存的 Access-Api-Dt: %s" % cached)
+            if not client.access_api_dt:
+                print("[*] 获取设备令牌 Access-Api-Dt...")
+                dt = client.fetch_device_dt()
+                print("    Access-Api-Dt: %s" % dt)
+        except Exception as e:
+            print("    [warn] 获取设备令牌失败: %s" % e)
+
+    print("[*] 获取用户信息...")
+    try:
+        user = client.get_user_info()
+        client.user_id = user.get("user_id") or client.user_id
+        if not client.member_id:
+            try:
+                client.member_id = int(user.get("ori_user_id") or 0)
+            except Exception:
+                client.member_id = 0
+        print("    用户: %s (id=%s, member_id=%s) 金币=%s" % (
+            user.get("name"), client.user_id, client.member_id, user.get("gold")))
+        stats["nick"] = str(user.get("name") or "")
+        try:
+            stats["gold_before"] = int(user.get("gold") or 0)
+        except Exception:
+            stats["gold_before"] = None
+    except ApiError as e:
+        print("[!] token 可能失效: %s" % e)
+        stats["err"] = "登录态失效: %s" % e
+        return 1
+
+    # 每日签到: 活动ID自动探测(第七期 10609043), 含埋点与金币统计
+    if not args.no_signin:
+        try:
+            sres = do_signin_flow(client, args)
+            if isinstance(sres, dict):
+                stats["signin"] = sres
+        except ApiError as e:
+            print("    [*] %s (已签到则忽略)" % e)
+            stats["signin"] = {"ok": False, "msg": str(e)}
+        except Exception as e:
+            print("    [warn] 签到流程异常: %s" % e)
+            stats["signin"] = {"ok": False, "msg": "签到异常: %s" % e}
+
+    if getattr(args, "only_signin", False):
+        print("[*] 仅签到模式, 跳过阅读任务")
+        return 0
+
+    print("[*] 获取任务活动...")
+    # 依次探测候选活动ID(每期活动会换), 取第一个有进行中任务的
+    activity_id = getattr(args, "activity", "") or ACTIVITY_ID
+    candidates = [activity_id] + [x for x in ACTIVITY_IDS if x != activity_id]
+    opts, opt, activity_id = None, None, None
+    for aid in candidates:
+        try:
+            o = client.get_optionp_list(aid)
+        except Exception as e:
+            print("    [warn] 活动 %s 查询失败: %s" % (aid, e))
+            continue
+        if o:
+            opts, activity_id = o, aid
+            print("    [*] 命中活动 %s" % aid)
+            break
+    if not opts:
+        print("[!] 当前没有进行中的任务活动")
+        stats["err"] = "没有进行中的任务活动"
+        return 1
+    opt = opts[0]
+    opt_id = opt["id"]
+    module_id = opt["m_id"]
+    print("    %s (option_id=%s, 任务数=%s)" % (opt["title"], opt_id, opt["task_num"]))
+
+    detail = client.get_optionp_detail(opt_id)
+    if not isinstance(detail, dict):
+        detail = {}
+    print("    今日已完成 %s/%s" % (detail.get("user_done_num"), detail.get("user_undone_num", 0) + (detail.get("user_done_num") or 0)))
+    try:
+        stats["done_before"] = int(detail.get("user_done_num") or 0)
+    except Exception:
+        stats["done_before"] = None
+
+    # 活动规则: time_limit = 完成任务的最短阅读秒数(不足前端提示"阅读太快", 服务端也会拒)
+    tl = client.time_limit(activity_id)
+    print("    [*] 活动要求最短阅读时长: %d 秒" % tl)
+
+    print("[*] 拉取任务列表...")
+    tasks = client.get_task_list(module_id, opt_id)
+    if not isinstance(tasks, list):
+        tasks = []
+    undone = [x for x in tasks if isinstance(x, dict) and not x.get("user_done")]
+    if args.task_id:
+        undone = [x for x in undone if x["id"] == args.task_id]
+    print("    共 %d 个任务, 未完成 %d 个" % (len(tasks), len(undone)))
+    stats["read_total"] = len(undone)
+    if not undone:
+        print("[*] 今日任务已全部完成, 无新任务可做")
+        # 满勤不代表没次数: 手机上读过、或上次跑到一半中断, 抽奖次数会留在服务端
+        if _qinglong_bool(_env_first("CAOYUAN_LOTTERY", "CYY_LOTTERY_ENABLE", default="1"), True):
+            try:
+                draws, gold, prizes = client.draw_lottery(activity_id)
+                if draws:
+                    wins = len([p for p in prizes if p and p != "未中奖"])
+                    print("[*] 抽奖完成 %d 次，中奖 %d 次，金币 +%d" % (draws, wins, gold))
+                    stats["lottery"] = {"draws": draws, "wins": wins, "gold": gold,
+                                        "prizes": prizes[:5]}
+            except Exception as e:
+                print("[warn] 抽奖流程异常: %s" % e)
+        print("[*] 收工")
+        return 0
+
+    limit = args.max_tasks or len(undone)
+    # 单篇阅读时长: 取 max(配置值, 活动 time_limit+5), 保证一定过审
+    read_seconds = args.read_seconds or DEFAULT_READ_SECONDS
+    min_need = tl + 5
+    if read_seconds < min_need:
+        print("[*] 阅读时长 %ds 低于活动要求, 自动上调为 %ds" % (read_seconds, min_need))
+        read_seconds = min_need
+    ignore_limit = str(os.environ.get("CAOYUAN_IGNORE_TIMELIMIT", "0")).strip().lower() in (
+        "1", "true", "yes", "on")
+    if ignore_limit:
+        read_seconds = args.read_seconds or 3
+        print("[*] 已忽略活动最短时长限制(CAOYUAN_IGNORE_TIMELIMIT), 每篇 %ds" % read_seconds)
+
+    done_count = 0
+    captcha_streak = 0   # 连续多少篇卡在滑块
+    skipped_claimed = 0  # 本设备/本号之前已领过，直接跳过（不是失败）
+    for task in undone[:limit]:
+        task_id = task["id"]
+        title = task.get("title") or ""
+        print("\n[+] 任务 #%s: %s" % (task_id, title))
+        try:
+            rule = task.get("rule") or {}
+            if isinstance(rule, str):
+                rule = json.loads(rule)
+        except Exception:
+            rule = {}
+
+        # ---- 计时起点: 真实App在 task_create 后、跳文章页前记录 startTime ----
+        t_start = time.time()
+
+        # 1. 创建任务记录
+        record_id = ""
+        created = None
+        try:
+            created = client.task_create(task_id)
+        except ApiError as e:
+            if ("参数" in str(e) or "验证" in str(e)) and not client.afs_tokenid:
+                print("    [*] 任务创建需滑块验证, 尝试自动破解...")
+                tokenid = client.solve_captcha_auto()
+                if tokenid:
+                    client.afs_tokenid = tokenid
+                    try:
+                        created = client.task_create(task_id)
+                    except ApiError as e2:
+                        print("    [warn] 任务创建失败: %s" % e2)
+                else:
+                    print("    [x] 自动验证失败, 跳过该任务")
+            else:
+                print("    [warn] 任务创建失败: %s" % e)
+        if isinstance(created, dict):
+            record_id = created.get("task_record_id") or ""
+            print("    任务记录: %s" % record_id)
+
+        info = client.parse_rule(rule)
+        article_id = info.get("article_id")
+
+        # 2. 打开文章 + 拉取详情(与真实文章页一致)
+        if article_id:
+            client.information_info_front(article_id)
+
+        # 3. 阅读足迹打卡 + 浏览量+1
+        if article_id:
+            try:
+                r = client.add_footprint(article_id, info.get("title") or title,
+                                         info.get("news_url", ""))
+                print("    打卡成功 footprint_id=%s%s" % (
+                    r.get("footprint_id"), "(重复)" if r.get("repeat") else ""))
+            except ApiError as e:
+                print("    [warn] 打卡失败: %s" % e)
+            try:
+                client.inc_num(article_id)
+            except ApiError as e:
+                print("    [warn] 浏览量上报失败: %s" % e)
+
+        # 4. 停留阅读(必须 >= 活动 time_limit, 否则判"阅读太快"不给奖励)
+        deadline = None if ignore_limit else t_start + read_seconds
+        waited = client.simulate_read(rule, read_seconds, deadline_ts=deadline)
+
+        # 5. 倒计时结束 -> 上报阅读完成
+        if article_id:
+            try:
+                client.complete_reading(article_id)
+                print("    阅读完成上报成功")
+            except ApiError as e:
+                print("    [warn] 阅读完成上报失败: %s" % e)
+
+            # 6. 上报阅读时长埋点(newsReadTime)
+            try:
+                client.report_event("newsReadTime", "readtime", "资讯阅读时长",
+                                    module_id=41602, content_id=article_id,
+                                    duration=waited, title=info.get("title") or title)
+            except Exception:
+                pass
+
+            # 7. 领取阅读积分(真正加金币的接口, 需停留满时长后再报)
+            already_claimed = False
+            try:
+                ep = client.edit_point(article_id, read_time=waited)
+                if ep.get("repeat"):
+                    print("    该文章积分已领取过(跳过)")
+                    already_claimed = True
+                else:
+                    print("    [OK] 阅读积分 +%s" % (ep.get("point") or 0))
+                    try:
+                        stats["read_gold"] = stats.get("read_gold", 0) + int(ep.get("point") or 0)
+                    except Exception:
+                        pass
+            except ApiError as e:
+                print("    [warn] 积分领取失败: %s" % e)
+
+            # 积分都领过了，task_done 必然报「同一设备只能完成一次任务」，不用再打接口
+            if already_claimed:
+                print("    [*] 本篇本设备已完成过，跳过（不计失败）")
+                skipped_claimed += 1
+                continue
+
+        # 8. 完成任务(需 task_record_id; 活动开启滑块验证时先解出 afs_tokenid)
+        if not record_id:
+            print("    [OK] 无任务记录, 阅读打卡完成视为任务完成")
+            done_count += 1
+            continue
+
+        def _finish(afs="", retry_left=1):
+            """完成任务, 返回 (成功, 结果)"""
+            try:
+                res = client.task_done(record_id, afs_tokenid=afs)
+                return True, res
+            except ApiError as ex:
+                return False, ex
+
+        afs = args.afs_token or client.afs_tokenid
+        captcha_dead = False
+        ok, result = _finish(afs)
+        if not ok and not args.afs_token:
+            # 先解滑块, 仍失败且疑似时长不足则补足时长再试一次
+            print("    [FAIL] %s" % result)
+            try:
+                tokenid = client.solve_captcha_auto()
+                if tokenid:
+                    client.afs_tokenid = tokenid
+                    ok, result = _finish(tokenid)
+            except Exception as e:
+                print("    [warn] 滑块破解失败: %s" % e)
+                captcha_dead = True
+            if not ok and not ignore_limit:
+                gap = tl + 5 - (time.time() - t_start)
+                if gap > 0:
+                    print("    [*] 疑似阅读时长不足, 补足 %d 秒后重试..." % (int(gap) + 1))
+                    time.sleep(int(gap) + 1)
+                    ok, result = _finish(client.afs_tokenid)
+
+        if ok:
+            res = result if isinstance(result, dict) else {}
+            option = res.get("option") if isinstance(res.get("option"), dict) else {}
+            lottery = res.get("lottery") if isinstance(res.get("lottery"), dict) else {}
+            print("    [OK] 完成任务! 奖励: %s %s%s" % (
+                option.get("goods_title") or "", option.get("title") or "",
+                (" | 抽奖 x%s" % lottery.get("num")) if lottery.get("id") else ""))
+            done_count += 1
+            captcha_streak = 0
+        else:
+            print("    [x] 任务未能完成: %s" % result)
+            # 1007「同一设备只能完成一次任务」= 这篇本设备已经做过，换个任务继续，别整号放弃
+            if "同一设备" in str(result) or "已领取" in str(result):
+                print("    [*] 本设备已完成过该任务，跳过本篇继续")
+                skipped_claimed += 1
+                continue
+            if captcha_dead:
+                # 滑块没解出来 -> 只跳过这一篇, 别把后面 9 篇一起扔掉
+                captcha_streak += 1
+                if captcha_streak >= 3:
+                    print("    [x] 连续 %d 篇卡在滑块, 放弃本账号剩余任务" % captcha_streak)
+                    break
+                print("    [*] 跳过本篇, 继续下一篇（滑块连续失败 %d/3）" % captcha_streak)
+                continue
+            break
+
+    # 阅读任务换来的抽奖次数全部抽掉(第八期新增: 每完成 1 篇送 1 次)
+    if _qinglong_bool(_env_first("CAOYUAN_LOTTERY", "CYY_LOTTERY_ENABLE", default="1"), True):
+        try:
+            draws, gold, prizes = client.draw_lottery(activity_id)
+            if draws:
+                wins = len([p for p in prizes if p and p != "未中奖"])
+                print("[*] 抽奖完成 %d 次，中奖 %d 次，金币 +%d" % (draws, wins, gold))
+                stats["lottery"] = {"draws": draws, "wins": wins, "gold": gold,
+                                    "prizes": prizes[:5]}
+        except Exception as e:
+            print("[warn] 抽奖流程异常: %s" % e)
+
+    # 汇总积分余额
+    try:
+        mp = client.get_module_point(41602, activity_id)
+        if isinstance(mp, dict):
+            print("\n[*] 活动积分余额: %s" % mp.get("point"))
+    except Exception:
+        pass
+    print("\n[*] 完成 %d/%d 个任务%s" % (
+        done_count, limit,
+        ("，%d 篇本设备已领过" % skipped_claimed) if skipped_claimed else ""))
+    # 真实金币余额(以账户 gold 为准, 不信接口回执里的加号)
+    try:
+        u2 = client.get_user_info() or {}
+        g2 = int(u2.get("gold") or 0)
+        g1 = stats.get("gold_before")
+        if g1 is not None:
+            print("[*] 金币余额: %s -> %s (%+d)" % (g1, g2, g2 - int(g1)))
+            stats["gold_after"] = g2
+            stats["gold_delta"] = g2 - int(g1)
+    except Exception as e:
+        print("    [warn] 金币余额查询失败: %s" % e)
+
+    stats["read_done"] = done_count
+    return 0
+
+
+
+
+def _looks_phone(s):
+    return str(s).isdigit() and len(str(s)) == 11
+
+
+def _split_account_line(line):
+    """一行 -> 若干账号。兼容 手机号#密码[#备注] 与 平铺 手机号#密码#手机号#密码"""
+    parts = [p.strip() for p in line.split("#")]
+    parts = [p for p in parts if p]
+    if len(parts) < 2:
+        return []
+    # 平铺写法: 第 3 段仍然是手机号 -> 两两配对
+    if len(parts) >= 4 and len(parts) % 2 == 0 and _looks_phone(parts[2]):
+        return [{"phone": parts[i], "password": parts[i + 1], "token": "", "note": ""}
+                for i in range(0, len(parts) - 1, 2)]
+    # 常规写法: 手机号#密码，# 之后的内容全部当备注(面板 js 的备注位)
+    return [{"phone": parts[0], "password": parts[1], "token": "",
+             "note": "#".join(parts[2:])}]
+
+
+def _parse_accounts_text(raw):
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("&", "\n")   # 面板 js 用 & 分隔多账号
+    accounts = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        accounts.extend(_split_account_line(line))
+    return accounts
+
+
+def _qinglong_read_accounts():
+    """读取面板变量，两种写法自动兼容:
+
+    面板草原云.js 那套（推荐，直接复用、无需新增变量）:
+      CYY_ACCOUNT   手机号#密码#备注，多账号用换行或 & 分隔
+    原版青龙那套:
+      CAOYUAN_ACCOUNTS  手机号#密码，多账号换行分隔，也支持平铺
+    也可用 CAOYUAN_ACCOUNT + CAOYUAN_PASSWORD 单账号。
+    """
+    for name in ("CAOYUAN_ACCOUNTS", "CYY_ACCOUNT", "cyy"):
+        raw = str(os.environ.get(name, "") or "18961849736#qwe123#金色故事&18013400651#qwe123#仙气飘飘&18914167267#qwe123#蓝壳note8双开&18452411602#qwe123#银壳note8pro&13814929369#qwe123#mi15").strip()
+        if raw:
+            accounts = _parse_accounts_text(raw)
+            if accounts:
+                print("[*] 从 %s 读取到 %d 个账号" % (name, len(accounts)))
+                return accounts
+
+    phone = str(os.environ.get("CAOYUAN_ACCOUNT", "") or "").strip()
+    pwd = str(os.environ.get("CAOYUAN_PASSWORD", "") or "").strip()
+    if phone and pwd:
+        return [{"phone": phone, "password": pwd, "token": "", "note": ""}]
+
+    # 兜底: 读取脚本同目录下的 账号.txt / accounts.txt(每行: 手机号#密码)
+    return _read_account_file()
+
+
+def _read_account_file():
+    """从脚本同目录的 账号.txt / accounts.txt 读取账号(每行: 手机号#密码)
+    本机直接双击运行时用这个, 青龙环境优先用环境变量"""
+    base = os.path.dirname(os.path.abspath(__file__)) or os.getcwd()
+    for name in ("账号.txt", "accounts.txt"):
+        path = os.path.join(base, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            continue
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#")
+        tokens = [x.strip() for x in text.split("#") if x.strip()]
+        accounts = []
+        i = 0
+        while i + 1 < len(tokens):
+            accounts.append({"phone": tokens[i], "password": tokens[i + 1], "token": ""})
+            i += 2
+        if accounts:
+            print("[*] 从 %s 读取到 %d 个账号" % (name, len(accounts)))
+            return accounts
+    return []
+
+
+def _qinglong_bool(value, default=True):
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("0", "false", "no", "off", "否", "关闭")
+
+
+def _env_first(*names, default=""):
+    """按顺序取第一个非空变量: 原版 CAOYUAN_* 优先，回落到面板 CYY_*"""
+    for n in names:
+        v = os.environ.get(n)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    return default
+
+
+def _cyy_net_err(msg):
+    """判断一条错误信息是不是「这条出口 IP 烂了」而不是「账号/配置有问题」。
+    只有前者值得换代理重跑，后者换 IP 也是白跑。"""
+    m = str(msg or "").lower()
+    if not m:
+        return False
+    keys = ("timed out", "timeout", "超时", "网络错误", "urlopen", "connection",
+            "remote end closed", "remote disconnected", "connection reset",
+            "connection aborted", "eof occurred", "ssl", "tls", "proxy",
+            "代理", "getaddrinfo", "temporary failure", "bad gateway",
+            "502", "503", "504", "handshake")
+    return any(k in m for k in keys)
+
+
+def _looks_proxy_addr(value):
+    """只有 ip:port / http://ip:port / socks5://host:port 算真代理。
+    带 path 的是「提取接口」(品赞 .../core-extract?...)，不能直接当代理用。"""
+    v = str(value or "").strip()
+    if not v:
+        return False
+    hostpart = v.split("://")[-1]
+    if "/" in hostpart:      # 有 path -> 提取接口
+        return False
+    return ":" in hostpart
+
+
+# 一个账号跑 10 篇 ≈ 11 分钟，提取接口的有效期抬到 15 分钟才够覆盖全程
+PROXY_TTL_MINUTES = 15
+
+
+def _bump_proxy_minutes(api_url, minutes=PROXY_TTL_MINUTES):
+    """把提取接口 URL 里的 minute=N 抬到 minutes（品赞默认给 1 分钟，跑不完一个号）"""
+    if "minute=" in api_url:
+        head, _, tail = api_url.partition("minute=")
+        i = 0
+        while i < len(tail) and tail[i].isdigit():
+            i += 1
+        if i:
+            return head + "minute=%d" % minutes + tail[i:]
+    sep = "&" if "?" in api_url else "?"
+    return api_url + sep + "minute=%d" % minutes
+
+
+def _find_ip_port(text):
+    """从提取接口返回里挖出 ip:port（txt / json / 混合都认）"""
+    for tok in str(text).replace(",", " ").replace("\n", " ").replace('"', " ").split():
+        host, sep, port = tok.partition(":")
+        if not sep or not port.isdigit():
+            continue
+        if host.count(".") == 3 and all(x.isdigit() for x in host.split(".")):
+            return tok
+    return ""
+
+
+def fetch_proxy_from_api(api_url, minutes=PROXY_TTL_MINUTES, timeout=20):
+    """从面板的代理提取接口拉一个 ip:port"""
+    url = _bump_proxy_minutes(api_url, minutes)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", "replace")
+    except Exception as e:
+        print("    [warn] 代理提取失败: %s" % e)
+        return ""
+    px = _find_ip_port(body)
+    if not px:
+        print("    [warn] 代理提取无 ip:port: %s" % body.strip()[:80])
+    return px
+
+
+def check_proxy_alive(proxy, timeout=15):
+    """用代理访问一次草原云静态资源，确认出口真的通（不通就换一个）"""
+    if not proxy:
+        return False
+    try:
+        handler = urllib.request.ProxyHandler({"http": "http://" + proxy,
+                                              "https": "http://" + proxy})
+        opener = urllib.request.build_opener(handler)
+        url = "%s/api/static_3/aossignin/_ac_detail/%s.json?id=%s" % (
+            STATIC_BASE, DEFAULT_SIGNIN_ACTIVITY, DEFAULT_SIGNIN_ACTIVITY)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with opener.open(req, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 推送：跑完一轮发一张「战报」（面板里已配好的推送通道直接用，不用另填密钥）
+# ---------------------------------------------------------------------------
+
+def _mask_phone(p):
+    p = str(p or "")
+    return "%s****%s" % (p[:3], p[-4:]) if (len(p) == 11 and p.isdigit()) else (p or "-")
+
+
+def _display_name(st):
+    name = (st.get("note") or "").strip() or (st.get("nick") or "").strip()
+    name = name.replace("🤪", "").replace("🌾", "").strip()
+    return name or _mask_phone(st.get("phone"))
+
+
+def _panel_db_path():
+    for p in (os.environ.get("CAOYUAN_PANEL_DB"), "/app/Dumb-Panel/daidai.db",
+              "/root/daidai-panel/Dumb-Panel/daidai.db"):
+        if p and os.path.exists(p):
+            return p
+    return ""
+
+
+def _load_push_channels():
+    """从面板 db 读启用的推送通道，返回 [(type, cfg)]"""
+    mode = _env_first("CAOYUAN_PUSH", default="auto").strip().lower()
+    if mode in ("0", "off", "false", "no", "none"):
+        return []
+    db = _panel_db_path()
+    if not db:
+        print("[warn] 找不到面板 db，跳过推送")
+        return []
+    try:
+        import sqlite3
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+        rows = conn.execute(
+            "select type, config from notify_channels where enabled=1").fetchall()
+        conn.close()
+    except Exception as e:
+        print("[warn] 读取推送通道失败: %s" % e)
+        return []
+    targets = []
+    for typ, cfg in rows:
+        try:
+            c = json.loads(cfg or "{}")
+        except Exception:
+            c = {}
+        typ = str(typ or "").lower()
+        if typ == "pushplus" and c.get("token"):
+            targets.append(("pushplus", c))
+        elif typ in ("dingtalk", "dingding") and c.get("webhook"):
+            targets.append(("dingtalk", c))
+        elif typ == "bark" and (c.get("url") or c.get("key")):
+            targets.append(("bark", c))
+        elif typ in ("wecom", "wechat_work", "qywx", "wecom_bot") and (c.get("webhook") or c.get("url")):
+            targets.append(("wecom", c))
+        elif typ == "pushdeer" and (c.get("url") or c.get("key")):
+            targets.append(("pushdeer", c))
+    return targets
+
+
+def _acc_view(st):
+    """把一个账号的统计压成展示用的字段"""
+    s = st.get("signin") or {}
+    gold_s = int(s.get("gold") or 0)
+    rd = int(st.get("read_done") or 0)
+    rt = int(st.get("read_total") or 0)
+    rg = int(st.get("read_gold") or 0)
+    lot = st.get("lottery") or {}
+    lg = int(lot.get("gold") or 0)
+    # 只有签到和抽奖真给金币；阅读给的是「活动积分」，不计入金币合计
+    total = gold_s + lg
+    db_ = int(st.get("done_before") or 0)
+    err = str(st.get("err") or "").strip()
+    if err:
+        icon, state = "❌", "没跑起来"
+    elif rt and rd >= rt:
+        icon, state = "🏆", "满勤"
+    elif not rt and db_:
+        # 开跑前服务端就已经 X/X（本周期内被手机 App 或别的脚本读过），没有可补的任务
+        icon, state = "🏅", "满勤"
+    elif rt and rd == 0:
+        icon, state = "⚠️", "阅读全挂"
+    elif rt:
+        icon, state = "✅", "部分完成"
+    elif s.get("ok"):
+        icon, state = "✅", "已签到"
+    else:
+        icon, state = "⚠️", "未签到"
+    return {"icon": icon, "state": state, "sign": s, "gold_sign": gold_s,
+            "read_done": rd, "read_total": rt, "read_gold": rg, "total": total,
+            "lot_draws": int(lot.get("draws") or 0), "lot_wins": int(lot.get("wins") or 0),
+            "lot_gold": lg,
+            "done_before": db_,
+            "wallet": int(s.get("total") or 0),
+            "has_wallet": s.get("total") is not None,
+            "err": err, "name": _display_name(st), "phone": _mask_phone(st.get("phone")),
+            "proxy": st.get("proxy") or ""}
+
+
+def _read_text(v):
+    """阅读列文案：有任务就显示 完成/总数；开跑前就满勤显示 X/X；确实跳过才写跳过"""
+    if v["read_total"]:
+        return "%d/%d" % (v["read_done"], v["read_total"])
+    if v.get("err"):
+        return "—"
+    if v.get("done_before"):
+        return "%d/%d" % (v["done_before"], v["done_before"])
+    return "跳过"
+
+
+def _acc_note(v):
+    """每号下面那行小字：连签进度 + 一句人话点评"""
+    s = v["sign"]
+    bits = []
+    if s.get("ok") and not s.get("already") and s.get("times"):
+        bits.append("连签第 %s 天" % s.get("times"))
+    elif s.get("already"):
+        bits.append("今天早签过了")
+    if s.get("big_left"):
+        bits.append("还差 %s 天拿 %s 金币大奖" % (s.get("big_left"), s.get("big_gold") or 100))
+    if v.get("lot_draws"):
+        bits.append("抽奖 %d 次中 %d 次 +%d 金币" % (
+            v["lot_draws"], v.get("lot_wins") or 0, v.get("lot_gold") or 0))
+    if v["err"]:
+        low = v["err"]
+        if "密码" in low:
+            bits.append("账号密码不对，去面板改一下")
+        elif "代理" in low:
+            bits.append("代理没拿到，这次跳过了")
+        else:
+            bits.append(low[:42])
+    elif s.get("msg") and not s.get("ok"):
+        bits.append(str(s.get("msg"))[:42])
+    elif v["read_total"] and v["read_done"] < v["read_total"]:
+        bits.append("差 %d 篇，明天早点跑" % (v["read_total"] - v["read_done"]))
+    elif not v["read_total"] and v.get("done_before"):
+        bits.append("开跑前就已读完 %d 篇（手机或别处读的），本次无需补读" % v["done_before"])
+    elif v["state"] == "满勤" and s.get("gold_sign"):
+        bits.append("满勤，稳")
+    return " · ".join(bits)
+
+
+def _build_report(rows, meta):
+    """rows=各账号统计, meta=整轮信息 -> (title, html, markdown, plain)"""
+    views = [_acc_view(r) for r in rows]
+    n = len(views)
+    n_full = sum(1 for v in views if v["state"] == "满勤")
+    n_fail = sum(1 for v in views if v["err"] or v["state"] in ("阅读全挂", "未签到"))
+    gold_sum = sum(v["total"] for v in views)
+    mins = (time.time() - meta.get("t0") or time.time()) / 60.0
+    mins = int(round(mins)) if 0 < mins < 600 else 0
+    lt = time.localtime()
+    date_cn = "%d月%d日" % (lt.tm_mon, lt.tm_mday)
+
+    if n_fail == 0 and n_full == n:
+        head_emoji, head_word = "🌾", "全员满勤"
+    elif n_fail == 0:
+        head_emoji, head_word = "🌾", "%d 个号全部跑完" % n
+    elif n_fail == n:
+        head_emoji, head_word = "🚨", "全部没跑成"
+    else:
+        head_emoji, head_word = "🌤", "%d 个成功 / %d 个待处理" % (n - n_fail, n_fail)
+
+    title = "%s 草原云 · %s" % (head_emoji, date_cn)
+    if n_fail:
+        title += "（%d 个号待处理）" % n_fail
+    cost = ("用时 %d 分钟" % mins) if mins else ""
+
+    # ---- HTML（微信/PushPlus） ----
+    cards = []
+    for v in views:
+        sign_txt = ("+%d" % v["gold_sign"]) if v["gold_sign"] else ("已签" if v["sign"].get("already") else "-")
+        read_txt = _read_text(v)
+        total_txt = ("+%d" % v["total"]) if not v["err"] else "-"
+        read_col = "#c0392b" if v["read_total"] and v["read_done"] >= v["read_total"] else "#4b5563"
+        note = _acc_note(v)
+        wallet_html = ('<span style="color:#9aa0a6;font-size:12px"> · 余额 %s</span>' % v["wallet"]) if v["has_wallet"] else ""
+        cards.append(
+            '<div style="background:#fff;border:1px solid #f0f0f3;border-radius:10px;'
+            'padding:10px 12px;margin-bottom:8px">'
+            '<div style="font-size:15px;font-weight:600;color:#111827">%s %s '
+            '<span style="font-weight:400;color:#a0a0a8;font-size:12px">%s</span></div>'
+            '<div style="font-size:13px;color:#4b5563;margin-top:5px">'
+            '签到 <b style="color:#e67e22">%s</b>　阅读 <b style="color:%s">%s</b>　'
+            '合计 <b style="color:#c0392b">%s</b>%s</div>'
+            '%s</div>' % (
+                v["icon"], v["name"], v["phone"], sign_txt, read_col, read_txt, total_txt,
+                wallet_html,
+                ('<div style="font-size:12px;color:#9aa0a6;margin-top:3px">%s</div>' % note) if note else ""))
+
+    html = (
+        '<div style="font-family:-apple-system,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;'
+        'background:#fbfbfd;padding:14px;border-radius:12px">'
+        '<div style="font-size:18px;font-weight:700;color:#111827">%s 草原云 · %s</div>'
+        '<div style="font-size:12px;color:#8b8b93;margin:6px 0 12px">%s · 金币 '
+        '<b style="color:#c0392b">+%d</b>%s</div>%s'
+        '<div style="margin-top:12px;font-size:11px;color:#a0a0a8;border-top:1px solid #eee;'
+        'padding-top:8px">每号独立 IP · 下次 %s · 呆呆面板</div></div>' % (
+            head_emoji, date_cn, head_word, gold_sum,
+            (" · %s" % cost) if cost else "", "".join(cards),
+            meta.get("next_run") or "明早 01:10"))
+
+    # ---- Markdown（钉钉/企业微信） ----
+    md_lines = ["### %s 草原云 · %s" % (head_emoji, date_cn),
+                "> %s · 金币 **+%d**%s" % (head_word, gold_sum, (" · %s" % cost) if cost else ""), ""]
+    for v in views:
+        sign_txt = ("+%d" % v["gold_sign"]) if v["gold_sign"] else ("已签" if v["sign"].get("already") else "-")
+        read_txt = _read_text(v)
+        total_txt = ("+%d" % v["total"]) if not v["err"] else "-"
+        note = _acc_note(v)
+        md_lines.append("**%s %s** <font color=#a0a0a8>%s</font>　%s" % (
+            v["icon"], v["name"], v["phone"], v["state"]))
+        md_lines.append("签到 <font color=#e67e22>%s</font>　阅读 **%s**　合计 **%s**%s" % (
+            sign_txt, read_txt, total_txt,
+            ("　<font color=#9aa0a6>余额 %s</font>" % v["wallet"]) if v["has_wallet"] else ""))
+        if note:
+            md_lines.append("<font color=#9aa0a6>%s</font>" % note)
+        md_lines.append("")
+    md_lines.append("<font color=#a0a0a8>每号独立 IP · 下次 %s · 呆呆面板</font>" % (
+        meta.get("next_run") or "明早 01:10"))
+    md = "\n".join(md_lines)
+
+    # ---- 纯文本（Bark/PushDeer） ----
+    plain = ["%s · 金币 +%d%s" % (head_word, gold_sum, (" · %s" % cost) if cost else ""), ""]
+    for v in views:
+        s = v["sign"]
+        sign_txt = ("+%d" % v["gold_sign"]) if v["gold_sign"] else ("已签" if s.get("already") else "-")
+        read_txt = _read_text(v)
+        total_txt = ("+%d" % v["total"]) if not v["err"] else "-"
+        plain.append("%s %s %s  签到%s 阅读%s 合计%s%s  %s" % (
+            v["icon"], v["name"], v["phone"], sign_txt, read_txt, total_txt,
+            (" 余额%s" % v["wallet"]) if v["has_wallet"] else "", _acc_note(v)))
+    plain.append("")
+    plain.append("每号独立 IP · 下次 %s" % (meta.get("next_run") or "明早 01:10"))
+    plain = "\n".join(plain)
+
+    return title, html, md, plain
+
+
+def _post_json_direct(url, payload, timeout=15):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    # 推送走直连，不套账号代理
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        return r.status, r.read().decode("utf-8", "replace")[:160]
+
+
+def _get_direct(url, timeout=15):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with opener.open(req, timeout=timeout) as r:
+        return r.status, r.read().decode("utf-8", "replace")[:160]
+
+
+def _push_one(typ, cfg, title, html, md, plain):
+    if typ == "pushplus":
+        return _post_json_direct("https://www.pushplus.plus/send", {
+            "token": cfg["token"], "title": title, "content": html, "template": "html"})
+    if typ == "dingtalk":
+        url = cfg["webhook"]
+        secret = (cfg.get("secret") or "").strip()
+        if secret:
+            ts = str(int(time.time() * 1000))
+            sign = base64.b64encode(hmac.new(
+                secret.encode("utf-8"), ("%s\n%s" % (ts, secret)).encode("utf-8"),
+                hashlib.sha256).digest()).decode()
+            sep = "&" if "?" in url else "?"
+            url = "%s%stimestamp=%s&sign=%s" % (url, sep, ts, urllib.parse.quote_plus(sign))
+        return _post_json_direct(url, {"msgtype": "markdown",
+                                       "markdown": {"title": title, "text": md}})
+    if typ in ("wecom",):
+        url = cfg.get("webhook") or cfg.get("url")
+        return _post_json_direct(url, {"msgtype": "markdown",
+                                       "markdown": {"content": md}})
+    if typ == "bark":
+        base = (cfg.get("url") or "https://api.day.app").rstrip("/")
+        if cfg.get("key"):
+            base = "%s/%s" % (base, cfg["key"])
+        q = urllib.parse.urlencode({"group": "草原云", "icon": "https://cyy.nmgcyy.com.cn/favicon.ico",
+                                    "level": "passive", "isArchive": 1})
+        return _get_direct("%s/%s/%s?%s" % (
+            base, urllib.parse.quote(title), urllib.parse.quote(plain), q))
+    if typ == "pushdeer":
+        base = (cfg.get("url") or "https://api2.pushdeer.com").rstrip("/")
+        if "pushdeer.com" in base:
+            base += "/message/push"
+        return _post_json_direct(base, {"pushkey": cfg.get("key") or cfg.get("pushkey"),
+                                        "text": title, "desp": plain})
+    return 0, "unsupported"
+
+
+def push_report(rows, meta):
+    """整轮结束发一张战报"""
+    targets = _load_push_channels()
+    if not targets:
+        return
+    title, html, md, plain = _build_report(rows, meta)
+    if _qinglong_bool(_env_first("CYY_PUSH_DRY", default="0"), False):
+        print("[*] 推送演练(未真发) 标题: %s" % title)
+        print(html)
+        return
+    for typ, cfg in targets:
+        try:
+            st, body = _push_one(typ, cfg, title, html, md, plain)
+            print("[*] 推送到 %s: HTTP %s %s" % (typ, st, (body or "").strip()[:80]))
+        except Exception as e:
+            print("[warn] 推送到 %s 失败: %s" % (typ, e))
+
+
+def qinglong_main():
+    accounts = _qinglong_read_accounts()
+    if not accounts:
+        print("[!] 未配置账号。请设置 CAOYUAN_ACCOUNTS，格式: 手机号#密码")
+        return 1
+
+    # 补跑指定账号: CAOYUAN_ONLY_PHONES=15366948685（多个用逗号/空格/换行分隔）
+    # 其余账号当天已经跑过了就别再动 —— 只留指定号跑
+    _only = str(_env_first("CAOYUAN_ONLY_PHONES", default="") or "").strip()
+    if _only:
+        _norm = _only.replace(",", " ").replace("\uff0c", " ").replace(";", " ") \
+                      .replace("\uff1b", " ").replace("\n", " ").replace("\t", " ")
+        _want = [x.strip() for x in _norm.split(" ") if x.strip()]
+        _before = len(accounts)
+        accounts = [a for a in accounts
+                    if str(a.get("phone") or "").strip() in _want
+                    or str(a.get("note") or "") in _want]
+        print("[*] 仅跑指定账号: %s（%d -> %d 个）" % ("/".join(_want), _before, len(accounts)))
+        if not accounts:
+            print("[!] CAOYUAN_ONLY_PHONES=%s 未匹配到任何账号，退出" % _only)
+            return 1
+
+    # 默认 65 秒: 活动 rule.time_limit=60, 留 5 秒余量(低于该值前端提示"阅读太快"、服务端也会拒)
+    read_seconds = int(_env_first("CAOYUAN_READ_SECONDS", "CYY_READ_SECONDS",
+                                  default=str(DEFAULT_READ_SECONDS)) or DEFAULT_READ_SECONDS)
+    if read_seconds < 60:
+        print("[!] 阅读时长 %d 秒低于活动要求 60 秒，已上调为 %d 秒" % (read_seconds, DEFAULT_READ_SECONDS))
+        read_seconds = DEFAULT_READ_SECONDS
+    signin = _qinglong_bool(_env_first("CAOYUAN_SIGNIN", "CYY_SIGNIN_ENABLE", default="1"), True)
+    max_tasks = int(_env_first("CAOYUAN_MAX_TASKS", "CYY_MAX_TASKS", default="0") or "0")
+    activity = _env_first("CAOYUAN_ACTIVITY", "CYY_ACTIVITY_ID")
+    # 0 = 自动探测仍在期内的签到活动
+    signin_activity = int(_env_first("CAOYUAN_SIGNIN_ACTIVITY", "CYY_SIGNIN_ACTIVITY_ID",
+                                     default="0") or "0")
+    if signin_activity == 10609026:
+        print("[*] 面板变量里的签到活动 10609026 已结束，改为自动探测在期活动")
+        signin_activity = 0
+    only_signin = _qinglong_bool(_env_first("CAOYUAN_ONLY_SIGNIN", default="0"), False)
+    if _env_first("CYY_READ_ENABLE", default="1") == "0":
+        only_signin = True   # 面板 js 的阅读开关，关掉就只做签到
+    # 代理模式:
+    #   account(默认) 每个账号开始前从提取接口拉一个新 IP（把 minute 抬到 15，够跑完 10 篇）
+    #   fixed         用 CAOYUAN_PROXY 指定的固定 ip:port
+    #   off           直连（多号连续直连容易被判同设备，不建议）
+    proxy_mode = _env_first("CAOYUAN_PROXY_MODE", default="account").strip().lower()
+    proxy_api = _env_first("CAOYUAN_PROXY_API", "PROXY_API", "PROXY_URL", "ltproxy_url")
+    fixed_proxy = _env_first("CAOYUAN_PROXY")
+    if fixed_proxy and not _looks_proxy_addr(fixed_proxy):
+        print("[!] CAOYUAN_PROXY=%s 不是 ip:port，已忽略" % fixed_proxy[:60])
+        fixed_proxy = ""
+    if _qinglong_bool(_env_first("CAOYUAN_NO_PROXY", default="0"), False):
+        proxy_mode = "off"
+    if proxy_mode == "account" and not proxy_api:
+        proxy_mode = "fixed" if fixed_proxy else "off"
+    if proxy_mode == "fixed" and not fixed_proxy:
+        proxy_mode = "off"
+    no_proxy = proxy_mode == "off"
+
+    print("[*] 共 %d 个账号" % len(accounts))
+    print("[*] 阅读时长: %d 秒; 签到: %s; 最大任务数: %s%s" % (
+        read_seconds, "开启" if signin else "关闭",
+        ("跳过" if only_signin else (max_tasks or "全部")),
+        " (仅签到模式)" if only_signin else ""))
+    if proxy_mode == "account":
+        print("[*] 代理模式: 每账号自动换 IP（提取接口，有效期抬到 %d 分钟）" % PROXY_TTL_MINUTES)
+    elif proxy_mode == "fixed":
+        print("[*] 代理模式: 固定代理 %s" % fixed_proxy)
+    else:
+        print("[!] 代理模式: 直连（多号同 IP 有风控风险，可用 CAOYUAN_PROXY_MODE 调整）")
+
+    # 拿不到代理时：strict=1 跳过该账号（绝不暴露服务器真实 IP），strict=0 退化为直连
+    proxy_strict = _qinglong_bool(_env_first("CAOYUAN_PROXY_STRICT", default="1"), True)
+    proxy_retry = int(_env_first("CAOYUAN_PROXY_RETRY", default="5") or "5")
+    ok_count = 0
+    skip_count = 0
+    rows = []          # 每号统计，最后汇总推送
+    t0 = time.time()
+
+    for idx, acc in enumerate(accounts, 1):
+        phone = acc.get("phone") or acc.get("token", "")[:20]
+        print("[*] 开始账号: %s (%d/%d)" % (phone, idx, len(accounts)))
+
+        # 本账号专用出口：一个号一个 IP，跑完全程不换
+        acc_proxy = ""
+        if proxy_mode == "account":
+            for attempt in range(1, proxy_retry + 1):
+                cand = fetch_proxy_from_api(proxy_api)
+                if cand and check_proxy_alive(cand):
+                    acc_proxy = cand
+                    print("    [*] 本账号代理: %s（第 %d 次提取）" % (cand, attempt))
+                    break
+                print("    [warn] 代理 %s 不可用，重试 %d/%d" % (
+                    cand or "(提取失败)", attempt, proxy_retry))
+                time.sleep(2)
+            if not acc_proxy:
+                if proxy_strict:
+                    print("    [!] %d 次都没拿到可用代理 -> 跳过本账号，保持服务器 IP 不外露" % proxy_retry)
+                    print("        （想允许直连兜底：设 CAOYUAN_PROXY_STRICT=0）")
+                    skip_count += 1
+                    rows.append({"phone": phone, "note": acc.get("note") or "",
+                                 "err": "代理不可用，已跳过"})
+                    print()
+                    continue
+                print("    [!] %d 次都没拿到可用代理，本账号退化为直连（CAOYUAN_PROXY_STRICT=0）" % proxy_retry)
+        elif proxy_mode == "fixed":
+            acc_proxy = fixed_proxy
+            if not check_proxy_alive(acc_proxy):
+                print("    [warn] 固定代理 %s 当前不可用，仍按配置使用（失败会体现在日志里）" % acc_proxy)
+            else:
+                print("    [*] 使用固定代理: %s" % acc_proxy)
+
+        # 代理「探活通过」≠「业务请求不超时」: 实测 153 号提到 218.95.39.56:11754，
+        # TCP 探活是通的，但 memberLogin 直接 urlopen timed out，整个账号就废了。
+        # 所以业务阶段也要能换 IP 重来 —— 默认 3 次（CAOYUAN_BIZ_RETRY 可调）。
+        biz_retry = int(_env_first("CAOYUAN_BIZ_RETRY", default="3") or "3")
+        biz_try = 0
+        while True:
+            biz_try += 1
+            try:
+                args = type("QingLongArgs", (), {})()
+                args.token = ""
+                args.user_id = 0
+                args.device_token = ""
+                args.access_api_dt = ""
+                args.api_dt = ""
+                args.app_user_token = ""
+                args.member_id = 0
+                args.user_name = ""
+                args.code = ""
+                args.activity = activity
+                args.signin_activity = signin_activity
+                args.no_signin = not signin
+                args.only_signin = only_signin
+                args.read_seconds = read_seconds
+                args.max_tasks = max_tasks
+                args.task_id = 0
+                args.afs_token = ""
+                args.proxy = acc_proxy
+                args.no_proxy = no_proxy
+                args.phone = phone
+                st = {}
+                rc = run_one_account(acc, args, acc_proxy, stats=st)
+                if rc in (None, 0):
+                    ok_count += 1
+                    rows.append(st)
+                    break
+                # rc 非 0 也可能只是「代理烂」, 同样给换 IP 的机会
+                err_txt = str(st.get("err") or "")
+                if proxy_mode == "account" and biz_try <= biz_retry and _cyy_net_err(err_txt):
+                    print("[!] 账号 %s 第 %d 次执行未成功: %s" % (phone, biz_try, err_txt[:80]))
+                    print("    [*] 判为代理/网络问题，换 IP 重跑（重试 %d/%d）" % (biz_try, biz_retry))
+                    time.sleep(3)
+                    new_proxy = ""
+                    for a2 in range(1, proxy_retry + 1):
+                        cand = fetch_proxy_from_api(proxy_api)
+                        if cand and check_proxy_alive(cand):
+                            new_proxy = cand
+                            print("    [*] 换新代理: %s（第 %d 次提取）" % (cand, a2))
+                            break
+                        print("    [warn] 新代理 %s 不可用，重试 %d/%d" % (
+                            cand or "(提取失败)", a2, proxy_retry))
+                        time.sleep(2)
+                    if new_proxy:
+                        acc_proxy = new_proxy
+                        continue
+                    if not proxy_strict:
+                        print("    [!] 换代理没拿到可用的，退化为直连重跑")
+                        acc_proxy = ""
+                        continue
+                    print("    [!] 换代理也没拿到可用的，放弃本账号")
+                    skip_count += 1
+                    rows.append({"phone": phone, "note": acc.get("note") or "",
+                                 "proxy": acc_proxy, "err": (err_txt or "代理不可用")[:60]})
+                    break
+                skip_count += 1
+                if not st.get("err"):
+                    st["err"] = "执行未成功(rc=%s)" % rc
+                rows.append(st)
+                break
+            except SystemExit:
+                raise
+            except Exception as e:
+                msg = str(e)
+                if proxy_mode == "account" and biz_try <= biz_retry and _cyy_net_err(msg):
+                    print("[!] 账号 %s 第 %d 次失败: %s" % (phone, biz_try, msg[:80]))
+                    print("    [*] 判为代理/网络问题，换 IP 重跑（重试 %d/%d）" % (biz_try, biz_retry))
+                    time.sleep(3)
+                    new_proxy = ""
+                    for a2 in range(1, proxy_retry + 1):
+                        cand = fetch_proxy_from_api(proxy_api)
+                        if cand and check_proxy_alive(cand):
+                            new_proxy = cand
+                            print("    [*] 换新代理: %s（第 %d 次提取）" % (cand, a2))
+                            break
+                        print("    [warn] 新代理 %s 不可用，重试 %d/%d" % (
+                            cand or "(提取失败)", a2, proxy_retry))
+                        time.sleep(2)
+                    if new_proxy:
+                        acc_proxy = new_proxy
+                        continue
+                    if not proxy_strict:
+                        print("    [!] 换代理没拿到可用的，退化为直连重跑")
+                        acc_proxy = ""
+                        continue
+                    print("    [!] 换代理也没拿到可用的，放弃本账号")
+                    skip_count += 1
+                    rows.append({"phone": phone, "note": acc.get("note") or "",
+                                 "proxy": acc_proxy, "err": msg[:60]})
+                    break
+                print("[!] 账号 %s 异常: %s" % (phone, e))
+                skip_count += 1
+                rows.append({"phone": phone, "note": acc.get("note") or "",
+                             "proxy": acc_proxy, "err": msg[:60]})
+                break
+        print()
+
+    if proxy_mode != "off":
+        print("[*] 账号统计: 成功 %d 个, 跳过/失败 %d 个" % (ok_count, skip_count))
+
+    # 战报推送（面板已配的通道；CAOYUAN_PUSH=off 关掉）
+    if not _qinglong_bool(_env_first("CAOYUAN_PUSH_SKIP", default="0"), False):
+        try:
+            push_report(rows, {"t0": t0, "ok": ok_count, "skip": skip_count,
+                               "next_run": "明早 01:10"})
+        except Exception as e:
+            print("[warn] 战报推送异常: %s" % e)
+
+    if skip_count and ok_count == 0:
+        print("[!] 本次全部账号都未成功（代理不可用或执行失败），请检查上方日志")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    # 带命令行参数 -> 命令行模式(支持 --help); 无任何参数 -> 青龙环境变量模式
+    if len(sys.argv) > 1:
+        sys.exit(main())
+    sys.exit(qinglong_main())
