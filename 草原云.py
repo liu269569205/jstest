@@ -2266,7 +2266,7 @@ def _qinglong_read_accounts():
     也可用 CAOYUAN_ACCOUNT + CAOYUAN_PASSWORD 单账号。
     """
     for name in ("CAOYUAN_ACCOUNTS", "CYY_ACCOUNT", "cyy"):
-        raw = str(os.environ.get(name, "") or "18961849736#qwe123#金色故事&18013400651#qwe123#仙气飘飘&18914167267#qwe123#蓝壳note8双开&18452411602#qwe123#银壳note8pro&13814929369#qwe123#mi15").strip()
+        raw = str(os.environ.get(name, "") or "").strip()
         if raw:
             accounts = _parse_accounts_text(raw)
             if accounts:
